@@ -114,7 +114,7 @@ async def test_basic_html_parser_reuses_the_bounded_response_without_refetch(sou
 async def test_terminal_import_rejects_targets_outside_saved_admin_connections(source, monkeypatch, terminal_id):
     config = sys.modules['open_webui.models.config'].Config
     config.get = AsyncMock(return_value=[{'id': 'configured-terminal'}])
-    router = ModuleType('open_webui.routers.terminals')
+    router = ModuleType('open_webui.routers.machines')
     router._http_terminal_context = AsyncMock(return_value=('https://example.test', {}, {}, None))
     monkeypatch.setitem(sys.modules, router.__name__, router)
     with pytest.raises(source.module.ImportSourceError, match='administrator'):
@@ -255,6 +255,24 @@ async def test_terminal_uses_fixed_encoded_endpoint_and_refuses_redirect(source,
     source.response.status = 302
     with pytest.raises(source.module.ImportSourceError, match='complete file'):
         await source.module.fetch_terminal_source(None, {'id': 'actor'}, {'terminal_id': 'saved'}, '/home/a.pdf', 1024)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize('base_url', ['ssh://managed', 'local://managed'])
+async def test_managed_source_opens_the_authorized_machine_client(source, monkeypatch, base_url):
+    bound = (base_url, {'X-User-Id': 'actor'}, {}, None)
+    monkeypatch.setattr(source.module, 'terminal_access', AsyncMock(return_value=bound))
+    machines = ModuleType('open_webui.utils.machines')
+    machines.get_machine_client = Mock(return_value=source.session.return_value)
+    monkeypatch.setitem(sys.modules, machines.__name__, machines)
+    result = await source.module.fetch_terminal_source(
+        None, SimpleNamespace(id='actor'), {'machine_id': 'managed'}, '/home/file.pdf', 1024
+    )
+    assert machines.get_machine_client.call_args.args == (base_url, 'actor')
+    assert source.requests[0][0] == f'{base_url}/files/view?path=%2Fhome%2Ffile.pdf'
+    assert source.requests[0][1]['allow_redirects'] is False
+    assert result.file.read() == b'raw bytes'
+    result.file.close()
 
 
 @pytest.mark.asyncio

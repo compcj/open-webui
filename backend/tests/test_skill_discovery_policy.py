@@ -205,6 +205,9 @@ def skill_block(monkeypatch):
         metadata={},
         extra_params={},
         terminal_id='terminal',
+        machine_id='terminal',
+        is_machine_ref=lambda value: value.startswith(('machine:', 'terminal:')),
+        strip_machine_prefix=lambda value: value.split(':', 1)[-1],
         mentioned_skill_ids=set(),
         tool_ids=[],
         files=[],
@@ -301,12 +304,14 @@ async def test_empty_terminal_listing_does_not_break_workspace_skills(skill_bloc
 def test_source_metadata_is_filtered_escaped_and_attribute_names_are_safe():
     ns = dict(
         escape=escape,
+        PARAGRAPH_IDS_KEY='',
+        get_source_paragraphs=lambda sources, *args: [[] for _ in sources],
         re=re,
         filter_source_metadata=lambda metadata: {
             k: v for k, v in metadata.items() if k in {'page', 'bad key', 'name', 'id', 'url'}
         },
     )
-    compile_nodes('utils/middleware.py', {'get_source_context'}, ns)
+    compile_nodes('utils/middleware.py', {'get_citation_ids', 'get_source_context'}, ns)
     context = ns['get_source_context'](
         [
             {
@@ -371,19 +376,20 @@ def terminal_runtime(monkeypatch):
     stub('open_webui.utils.headers', bearer_auth_header=lambda key: {'Authorization': f'Bearer {key}'})
 
     async def connections(user):
-        return await config.Config.get('terminal_server.connections')
+        return await config.Config.get('machines.connections')
 
     stub(
         'open_webui.utils.tether',
-        get_terminal_connections=connections,
-        get_terminal_client=lambda url, user_id=None, service='open_terminal', **kwargs: aiohttp.ClientSession(
-            **kwargs
-        ),
+        get_machine_connections=connections,
+        get_machine_client=lambda url, user_id=None, service='open_terminal', **kwargs: aiohttp.ClientSession(**kwargs),
     )
     ns = dict(
         asyncio=asyncio,
         ENABLE_TOOL_SERVERS=True,
-        AIOHTTP_CLIENT_TIMEOUT_TERMINAL=5,
+        AIOHTTP_CLIENT_TIMEOUT_MACHINE=5,
+        is_machine_ref=lambda value: value.startswith(('machine:', 'terminal:')),
+        get_machine_client=sys.modules['open_webui.utils.tether'].get_machine_client,
+        machine_id_of=lambda data: data.get('machine_id', data.get('terminal_id')),
         quote=quote,
         hashlib=hashlib,
         ntpath=ntpath,
@@ -396,32 +402,32 @@ def terminal_runtime(monkeypatch):
         terminal_context_id=lambda *args: None,
         terminal_context_config=lambda *args: {},
         terminal_context_available=lambda *args: True,
-        get_terminal_server_url=lambda connection: connection['url'],
+        get_machine_url=lambda connection: connection['url'],
         log=logging.getLogger(__name__),
     )
 
     async def find_connection(user, selector, metadata, request=None):
         from open_webui.utils.access_control import has_connection_access
-        from open_webui.utils.tether import get_terminal_connections
+        from open_webui.utils.tether import get_machine_connections
 
-        for item in await get_terminal_connections(user):
+        for item in await get_machine_connections(user):
             if item.get('id') == selector and item.get('enabled', True) and await has_connection_access(user, item):
                 return item
         return None
 
-    ns.update(find_terminal_connection=find_connection, terminal_headers=lambda _: {})
+    ns.update(find_machine_connection=find_connection, machine_headers=lambda _: {})
     compile_nodes(
-        'utils/terminals.py',
+        'utils/machines/__init__.py',
         {
-            'get_terminal_request_info',
-            '_get_terminal_request_info',
+            'get_machine_request_info',
+            '_get_machine_request_info',
             'can_use_personal_terminal',
-            'resolve_terminal_connection',
-            'get_terminal_json',
-            'get_terminal_skills',
-            'get_terminal_skill',
-            'load_terminal_skill',
-            'terminal_skills_auto_discovery',
+            'resolve_machine_connection',
+            'get_machine_json',
+            'get_machine_skills',
+            'get_machine_skill',
+            'load_machine_skill',
+            'machine_skills_auto_discovery',
         },
         ns,
     )
@@ -431,12 +437,12 @@ def terminal_runtime(monkeypatch):
 @pytest.mark.asyncio
 async def test_terminal_resolution_listing_and_content_fail_softly(terminal_runtime):
     ns, config = terminal_runtime
-    assert await ns['get_terminal_request_info'](object(), {}, {'terminal_id': 't'}) is None
-    assert await ns['get_terminal_skills'](object(), {}, {'terminal_id': 't'}) == []
-    assert await ns['get_terminal_skill'](object(), {}, {'terminal_id': 't'}, 'skill') is None
-    ns['resolve_terminal_connection'] = AsyncMock(side_effect=TimeoutError('unavailable'))
-    assert await ns['get_terminal_skills'](object(), {}, {'terminal_id': 't'}) == []
-    assert await ns['get_terminal_skill'](object(), {}, {'terminal_id': 't'}, 'skill') is None
+    assert await ns['get_machine_request_info'](object(), {}, {'terminal_id': 't'}) is None
+    assert await ns['get_machine_skills'](object(), {}, {'terminal_id': 't'}) == []
+    assert await ns['get_machine_skill'](object(), {}, {'terminal_id': 't'}, 'skill') is None
+    ns['resolve_machine_connection'] = AsyncMock(side_effect=TimeoutError('unavailable'))
+    assert await ns['get_machine_skills'](object(), {}, {'terminal_id': 't'}) == []
+    assert await ns['get_machine_skill'](object(), {}, {'terminal_id': 't'}, 'skill') is None
 
 
 @pytest.mark.asyncio
@@ -446,14 +452,14 @@ async def test_only_stored_terminal_connection_grants_discovery(terminal_runtime
         'terminal_id': 'https://personal.test',
         'tool_servers': [{'url': 'https://personal.test', 'config': {'auto_discover_skills': True}}],
     }
-    assert await ns['terminal_skills_auto_discovery'](direct) is False
+    assert await ns['machine_skills_auto_discovery'](direct) is False
     config.get.return_value = [{'id': 't', 'config': {'auto_discover_skills': True}}]
-    assert await ns['terminal_skills_auto_discovery']({'terminal_id': 't'}) is True
-    assert await ns['terminal_skills_auto_discovery']({'terminal_id': 'other'}) is False
+    assert await ns['machine_skills_auto_discovery']({'terminal_id': 't'}) is True
+    assert await ns['machine_skills_auto_discovery']({'terminal_id': 'other'}) is False
     config.get.return_value = [{'id': 't'}]
-    assert await ns['terminal_skills_auto_discovery']({'terminal_id': 't'}) is False
+    assert await ns['machine_skills_auto_discovery']({'terminal_id': 't'}) is False
     config.get.side_effect = TimeoutError('unavailable')
-    assert await ns['terminal_skills_auto_discovery']({'terminal_id': 't'}) is False
+    assert await ns['machine_skills_auto_discovery']({'terminal_id': 't'}) is False
 
 
 @pytest.mark.asyncio
@@ -509,11 +515,14 @@ def view_runtime(monkeypatch):
     prepare = AsyncMock(side_effect=TimeoutError('terminal unavailable'))
     fake('open_webui.utils.skills_runtime', openclaw_meta=lambda s: {'files': {}}, prepare_skills_for_terminal=prepare)
     terminal = fake(
-        'open_webui.utils.terminals',
-        get_terminal_skill=AsyncMock(return_value={'content': 'terminal instructions', 'next_offset': None}),
+        'open_webui.utils.machines',
+        get_machine_skill=AsyncMock(return_value={'content': 'terminal instructions', 'next_offset': None}),
     )
     ns = dict(
         JSONCodec=json,
+        is_machine_ref=lambda value: value.startswith(('machine:', 'terminal:')),
+        strip_machine_prefix=lambda value: value.split(':', 1)[-1],
+        machine_id_of=lambda data: data.get('machine_id', data.get('terminal_id')),
         log=logging.getLogger(__name__),
         unquote=unquote,
         skill_content_page=skill_content_page,
@@ -541,7 +550,7 @@ async def test_view_skill_cannot_load_outside_authorized_turn_context(view_runti
     )
     assert result.get('error') == 'Skill not available in this chat context'
     prepare.assert_not_awaited()
-    terminal.get_terminal_skill.assert_not_awaited()
+    terminal.get_machine_skill.assert_not_awaited()
 
 
 @pytest.mark.asyncio
@@ -600,10 +609,10 @@ async def test_selected_terminal_skills_are_fetched_fresh_and_names_are_encoded(
     port = runner.addresses[0][1]
     config.get.return_value = [{'id': 'one', 'url': f'http://127.0.0.1:{port}'}]
     try:
-        first = await ns['get_terminal_skills'](object(), {'id': 'owner'}, {'terminal_id': 'one'})
-        second = await ns['get_terminal_skills'](object(), {'id': 'owner'}, {'terminal_id': 'one'})
+        first = await ns['get_machine_skills'](object(), {'id': 'owner'}, {'terminal_id': 'one'})
+        second = await ns['get_machine_skills'](object(), {'id': 'owner'}, {'terminal_id': 'one'})
         assert first == second == [{'id': 'terminal:one', 'name': 'one'}]
-        loaded = await ns['get_terminal_skill'](object(), {'id': 'owner'}, {'terminal_id': 'one'}, 'one/variant')
+        loaded = await ns['get_machine_skill'](object(), {'id': 'owner'}, {'terminal_id': 'one'}, 'one/variant')
         assert loaded['directory'] == '/home/.agents/skills/one'
         assert loaded['resources'] == ['run.py']
         assert requests == [('/skills', 'owner'), ('/skills', 'owner'), ('/skills/read?name=one/variant', 'owner')]
@@ -618,7 +627,7 @@ async def test_home_agents_md_reloads_per_turn_without_skill_discovery(terminal_
 
     ns, config = terminal_runtime
     ns.update(posixpath=posixpath, MAX_AGENTS_MD_BYTES=32 * 1024)
-    compile_nodes('utils/terminals.py', {'get_terminal_agents_md'}, ns)
+    compile_nodes('utils/machines/__init__.py', {'get_machine_agents_md'}, ns)
     state = {'content': 'first turn'}
 
     async def home(request):
@@ -639,15 +648,15 @@ async def test_home_agents_md_reloads_per_turn_without_skill_discovery(terminal_
     config.get.return_value = [{'id': 'one', 'url': f'http://127.0.0.1:{port}'}]
     try:
         assert (
-            await ns['get_terminal_agents_md'](object(), {'id': 'owner'}, {'terminal_id': 'one'})
+            await ns['get_machine_agents_md'](object(), {'id': 'owner'}, {'terminal_id': 'one'})
             == '# AGENTS.md\n\nfirst turn'
         )
         state['content'] = 'next turn'
         assert (
-            await ns['get_terminal_agents_md'](object(), {'id': 'owner'}, {'terminal_id': 'one'})
+            await ns['get_machine_agents_md'](object(), {'id': 'owner'}, {'terminal_id': 'one'})
             == '# AGENTS.md\n\nnext turn'
         )
-        assert all(call.args[0] == 'terminal_server.connections' for call in config.get.await_args_list)
+        assert all(call.args[0] == 'machines.connections' for call in config.get.await_args_list)
     finally:
         await runner.cleanup()
 
@@ -662,7 +671,7 @@ async def test_read_skill_file_requires_authorized_turn_context(view_runtime, sk
         )
     )
     assert result.get('error') == 'Skill not available in this chat context'
-    terminal.get_terminal_skill.assert_not_awaited()
+    terminal.get_machine_skill.assert_not_awaited()
 
 
 @pytest.mark.asyncio

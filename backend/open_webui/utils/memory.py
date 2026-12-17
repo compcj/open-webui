@@ -6,9 +6,14 @@ import re
 from typing import Any
 
 from fastapi import HTTPException
+from sqlalchemy import select
+from open_webui.models.chats import Chat, Chats
 from open_webui.models.config import Config
+from open_webui.models.folders import Folder, FolderModel, Folders
 from open_webui.models.memories import Memories
 from open_webui.utils.access_control import has_permission
+from open_webui.utils.access_control.folders import has_folder_access
+from open_webui.utils.chat_id import is_saved_chat_id
 from open_webui.utils.json_codec import JSONCodec
 from open_webui.utils.misc import add_or_update_system_message, get_content_from_message, get_last_user_message_item
 from open_webui.utils.tool_features import memory_enabled
@@ -249,6 +254,31 @@ def memory_path_hints(query: str, memories: list, limit: int = 6) -> list[str]:
     return hints
 
 
+async def get_memory_folder(user, metadata: dict | None) -> FolderModel | None:
+    """The folder a chat's memories belong to: the saved chat's folder, else the one a temporary chat names."""
+    metadata = metadata or {}
+    chat_id = metadata.get('chat_id')
+    folder_id = await Chats.get_chat_folder_id(chat_id, user.id) if is_saved_chat_id(chat_id) else None
+    folder_id = folder_id or metadata.get('folder_id')
+    folder = await Folders.get_folder_by_id(folder_id) if folder_id else None
+    if not folder or (user.role != 'admin' and not await has_folder_access(user.id, folder, 'read', db=None)):
+        return None
+    return folder
+
+
+async def get_chat_search_condition(user, metadata: dict | None):
+    """Past chats this chat may look up: its folder's if that is Folder only, else all but Folder only folders'."""
+    folder = await get_memory_folder(user, metadata)
+    if is_folder_only(folder):
+        return Chat.folder_id == folder.id
+    return ~select(Folder.id).where(Folder.id == Chat.folder_id, Folder.data['memory'].as_string() == 'folder').exists()
+
+
+def is_folder_only(folder: FolderModel | None) -> bool:
+    """Whether the folder's chats use only its own memories, leaving out account memories."""
+    return bool(folder) and (folder.data or {}).get('memory') == 'folder'
+
+
 def validate_memory_operations(form_data) -> list[dict]:
     if not form_data.operations:
         raise HTTPException(status_code=400, detail='No memory operations provided')
@@ -284,10 +314,31 @@ def validate_memory_operations(form_data) -> list[dict]:
     return operations
 
 
+def model_allows_memory(model: dict | None) -> bool:
+    return ((model or {}).get('info', {}).get('meta', {}).get('capabilities') or {}).get('memory', True)
+
+
+async def memory_context_enabled(user, features: dict) -> bool:
+    """Whether this request asked for memory context and the user may have it."""
+    if not (
+        features.get('memory')
+        and await Config.get('memories.enable')
+        and await Config.get('memories.system_context.enable')
+    ):
+        return False
+    # features is client-supplied; re-check the permission the native FC path enforces.
+    return getattr(user, 'role', None) == 'admin' or await has_permission(
+        getattr(user, 'id', ''),
+        'features.memories',
+        await Config.get('user.permissions'),
+    )
+
+
 async def recall_memories(
-    request, messages: list[dict], user, model: dict | None = None, features: dict | None = None, *, sent: str = ''
+    request, messages: list[dict], user, model: dict | None = None, sent: str = '', folder: FolderModel | None = None
 ) -> str:
-    if not await memory_enabled(features or {}, model or {}, user):
+    """Recall memories for the latest turn, leaving out any whose line is already in the earlier recall text `sent`."""
+    if not model_allows_memory(model):
         return ''
 
     target = get_last_user_message_item(messages)
@@ -310,27 +361,33 @@ async def recall_memories(
     if not query:
         return ''
 
-    all_memories = await Memories.get_memories_by_user_id(user.id)
+    memories = (
+        await Memories.get_chat_memories(user.id, folder.id if folder else None, folder_only=is_folder_only(folder))
+        or []
+    )
+    visible_ids = {memory.id for memory in memories}
     results = None
     try:
         from open_webui.routers.memories import QueryMemoryForm, query_memory
 
-        results = await query_memory(request, QueryMemoryForm(content=query, k=8), user)
+        # Other folders' memories are dropped below, so ask for more than are kept.
+        results = await query_memory(request, QueryMemoryForm(content=query, k=16), user)
     except Exception as e:
         log.debug(e)
 
-    sections = {'user': [], 'neighborhood': [], 'context': []}
+    sections = {'user': [], 'folder': [], 'neighborhood': [], 'context': []}
     seen_ids = set()
-    for memory in sorted(
-        [memory for memory in (all_memories or []) if memory.type == 'user'],
-        key=lambda item: (item.path or '', item.updated_at or 0, item.id or ''),
+    for key, rows in (
+        ('user', [memory for memory in memories if memory.type == 'user' and not memory.folder_id]),
+        ('folder', [memory for memory in memories if memory.type == 'user' and memory.folder_id]),
     ):
-        seen_ids.add(memory.id)
-        sections['user'].append(memory_label(memory))
+        for memory in sorted(rows, key=lambda item: (item.path or '', item.updated_at or 0, item.id or '')):
+            seen_ids.add(memory.id)
+            sections[key].append(memory_label(memory))
 
-    for hint in memory_path_hints(query, all_memories):
+    for hint in memory_path_hints(query, memories):
         for memory in search_memory_rows(
-            all_memories,
+            memories,
             path=hint,
             memory_type='context',
             limit=4,
@@ -352,7 +409,7 @@ async def recall_memories(
             memory_id = None
             if results.ids and results.ids[0] and len(results.ids[0]) > doc_idx:
                 memory_id = results.ids[0][doc_idx]
-            if memory_id and memory_id in seen_ids:
+            if memory_id and (memory_id in seen_ids or memory_id not in visible_ids):
                 continue
             if memory_id:
                 seen_ids.add(memory_id)
@@ -366,6 +423,7 @@ async def recall_memories(
     parts = []
     for title, key in (
         ('User Memory', 'user'),
+        ('Folder Memory', 'folder'),
         ('Memory Neighborhood', 'neighborhood'),
         ('Relevant Context', 'context'),
     ):
@@ -404,18 +462,16 @@ async def recall_memories(
     return f'{MEMORY_CONTEXT_OPEN}\n{rendered}\n{MEMORY_CONTEXT_CLOSE}'
 
 
-async def add_memory_context(request, form_data: dict, user, model: dict | None = None, features: dict | None = None):
-    context = await recall_memories(request, form_data.get('messages', []), user, model, features)
-    if context:
-        messages = form_data.get('messages', [])
-        if messages and messages[0].get('role') == 'system':
-            content = messages[0].get('content', '')
-            if isinstance(content, str) and MEMORY_CONTEXT_OPEN in content:
-                start = content.find(MEMORY_CONTEXT_OPEN)
-                end = content.find(MEMORY_CONTEXT_CLOSE, start)
-                if end != -1:
-                    messages[0]['content'] = (content[:start] + content[end + len(MEMORY_CONTEXT_CLOSE) :]).strip()
-        form_data['messages'] = add_or_update_system_message(context, messages, append=True)
+async def add_memory_context(
+    request, form_data: dict, user, model: dict | None = None, folder: FolderModel | None = None
+):
+    context = await recall_memories(request, form_data.get('messages', []), user, model, folder=folder)
+    target = get_last_user_message_item(form_data.get('messages', []))
+    if context and target is not None:
+        content = target.get('content') or ''
+        target['content'] = (
+            [*content, {'type': 'text', 'text': context}] if isinstance(content, list) else f'{content}\n{context}'
+        )
     return form_data
 
 
@@ -490,7 +546,10 @@ async def _review_memory(
     assistant_message: dict,
     messages: list[dict],
 ) -> None:
-    existing_memories = await Memories.get_memories_by_user_id(user.id)
+    folder = await get_memory_folder(user, metadata)
+    existing_memories = await Memories.get_chat_memories(
+        user.id, folder.id if folder else None, folder_only=is_folder_only(folder)
+    )
     existing_lines = [
         f'- id={memory.id} type={memory.type} path={memory.path or ""} content={memory.content}'
         for memory in (existing_memories or [])[:80]

@@ -25,11 +25,11 @@ def runtime():
     )
     effect = AsyncMock(return_value={'data': 'result'})
     ns['get_updated_tool_function'] = AsyncMock(return_value=effect)
-    ns['build_terminal_file_tool_result'] = lambda *args: None
+    ns['build_machine_file_tool_result'] = lambda *args: None
     ns['process_tool_result'] = AsyncMock(
         return_value=('canonical result', [{'type': 'image', 'url': 'synthetic.png'}], ['embed'])
     )
-    ns['terminal_event_handler'] = AsyncMock()
+    ns['machine_event_handler'] = AsyncMock()
     return SimpleNamespace(ns=ns, effect=effect)
 
 
@@ -49,7 +49,7 @@ async def test_approved_callable_result_is_assembled_once_with_files_and_embeds(
         'embeds': ['embed'],
     }
     ns['process_tool_result'].assert_awaited_once()
-    ns['terminal_event_handler'].assert_awaited_once()
+    ns['machine_event_handler'].assert_awaited_once()
 
 
 @pytest.mark.asyncio

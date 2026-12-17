@@ -1,7 +1,6 @@
 import asyncio
 import json
 import logging
-import random
 import sys
 import time
 import uuid
@@ -29,6 +28,8 @@ from open_webui.socket.main import (
     get_event_call,
     get_event_emitter,
 )
+from open_webui.models.config import Config
+from open_webui.utils.audit import log_model_usage
 from open_webui.utils.chat_id import get_temporary_chat_session_id
 from open_webui.utils.filter import (
     get_filter_functions,
@@ -45,7 +46,9 @@ from open_webui.utils.payload import (
 from open_webui.utils.response import (
     convert_ollama_response_to_chat_completions,
     convert_ollama_stream_to_chat_completions,
+    get_response_usage,
 )
+from open_webui.utils.router_models import resolve_router_model
 from starlette.responses import JSONResponse, Response, StreamingResponse
 
 logging.basicConfig(stream=sys.stdout, level=GLOBAL_LOG_LEVEL)
@@ -253,7 +256,7 @@ async def prepare_chat_system_prompt(request: Request, form_data: dict, user: An
     return body
 
 
-async def generate_chat_completion(
+async def dispatch_chat_completion(
     request: Request,
     form_data: dict,
     user: Any,
@@ -269,6 +272,13 @@ async def generate_chat_completion(
         body = {key: deepcopy(value) for key, value in form_data.items() if key != 'metadata'}
         if 'metadata' in form_data:
             body['metadata'] = dict(form_data['metadata'])
+        state = getattr(request.state, 'context_compaction', None) or {}
+        if state.get('mode') != 'v2' and any(
+            isinstance(m, dict) and (m.get('role') == 'tool' or m.get('output')) for m in body.get('messages') or []
+        ):
+            from open_webui.utils.tool_citations import limit_tool_inputs
+
+            limit_tool_inputs(body, await Config.get('tools.output_max_chars', 100000))
         return await _generate_chat_completion(request, body, user, bypass_filter, bypass_system_prompt)
 
     # Detect internal tasks before state metadata is merged by the dispatcher.
@@ -327,125 +337,139 @@ async def _generate_chat_completion(
 
     if getattr(request.state, 'direct', False) and model_id == getattr(request.state, 'model', {}).get('id'):
         return await generate_direct_chat_completion(request, form_data, user=user, models=models)
-    else:
-        # Check if user has access to the model
+    # Check if user has access to the model
+    if not bypass_filter and user.role == 'user':
+        try:
+            await check_model_access(user, model)
+        except Exception as e:
+            raise e
+
+    # Router model: target already resolved by process_chat_payload.
+    # Inject selected_model_id and strategy into the response for the frontend.
+    metadata = form_data.get('metadata', {})
+    selected_model_id = metadata.pop('selected_model_id', None)
+    strategy = metadata.pop('strategy', None)
+    # Also clear from request.state.metadata so the merge on the recursive
+    # call doesn't re-add them.
+    if hasattr(request.state, 'metadata'):
+        request.state.metadata.pop('selected_model_id', None)
+        request.state.metadata.pop('strategy', None)
+
+    # Fallback for paths that skip process_chat_payload (title, tags, follow-ups),
+    # so background tasks for sensitive chats are routed too.
+    if not selected_model_id and model.get('owned_by') == 'router':
+        # Tasks route on the text they are about, not on their own instructions.
+        task_body = metadata.get('task_body')
+        routing_form_data = form_data
+        if task_body:
+            messages = list(task_body.get('messages') or [])
+            if task_body.get('prompt'):
+                messages.append({'role': 'user', 'content': task_body['prompt']})
+            messages += [{'role': 'assistant', 'content': content} for content in task_body.get('responses') or []]
+            routing_form_data = {**form_data, 'messages': messages}
+        selected_model_id, strategy = await resolve_router_model(request, model['id'], routing_form_data, user)
+        form_data['model'] = selected_model_id
+
+        # bypass_filter recursion below skips the access check; gate the resolved model here.
         if not bypass_filter and user.role == 'user':
-            try:
-                await check_model_access(user, model)
-            except Exception as e:
-                raise e
+            selected_model = request.app.state.MODELS.get(selected_model_id)
+            if selected_model:
+                await check_model_access(user, selected_model)
 
-        # Arena model — sub-model was already resolved by process_chat_payload.
-        # Inject selected_model_id into the response for the frontend.
-        metadata = form_data.get('metadata', {})
-        selected_model_id = metadata.pop('selected_model_id', None)
-        # Also clear from request.state.metadata to prevent the merge at
-        # lines 177-179 from re-adding it on the recursive call.
-        if hasattr(request.state, 'metadata'):
-            request.state.metadata.pop('selected_model_id', None)
+    if selected_model_id:
+        if form_data.get('stream') == True:
 
-        # Fallback: if generate_chat_completion is called with an arena model
-        # from a path that did NOT go through process_chat_payload (e.g.,
-        # background tasks for title/follow-up/tags generation), resolve now.
-        if not selected_model_id and model.get('owned_by') == 'arena':
-            model_ids = model.get('info', {}).get('meta', {}).get('model_ids')
-            filter_mode = model.get('info', {}).get('meta', {}).get('filter_mode')
-            if model_ids and filter_mode == 'exclude':
-                model_ids = [
-                    available_model['id']
-                    for available_model in list(request.app.state.MODELS.values())
-                    if available_model.get('owned_by') != 'arena' and available_model['id'] not in model_ids
-                ]
+            async def stream_wrapper(stream):
+                yield f'data: {JSONCodec.dumps({"selected_model_id": selected_model_id, "strategy": strategy})}\n\n'
+                async for chunk in stream:
+                    yield chunk
 
-            if isinstance(model_ids, list) and model_ids:
-                selected_model_id = random.choice(model_ids)
-            else:
-                model_ids = [
-                    available_model['id']
-                    for available_model in list(request.app.state.MODELS.values())
-                    if available_model.get('owned_by') != 'arena'
-                ]
-                selected_model_id = random.choice(model_ids)
-
-            form_data['model'] = selected_model_id
-
-            # bypass_filter recursion below skips the line-200 check; gate the resolved model here.
-            if not bypass_filter and user.role == 'user':
-                selected_model = request.app.state.MODELS.get(selected_model_id)
-                if selected_model:
-                    await check_model_access(user, selected_model)
-
-        if selected_model_id:
-            if form_data.get('stream') == True:
-
-                async def stream_wrapper(stream):
-                    yield f'data: {JSONCodec.dumps({"selected_model_id": selected_model_id})}\n\n'
-                    async for chunk in stream:
-                        yield chunk
-
-                response = await generate_chat_completion(
-                    request,
-                    form_data,
-                    user,
-                    bypass_filter=True,
-                    bypass_system_prompt=bypass_system_prompt,
-                )
-                # Upstream errors come back as a response object.
-                if not isinstance(response, StreamingResponse):
-                    return response
-                return StreamingResponse(
-                    stream_wrapper(response.body_iterator),
-                    media_type='text/event-stream',
-                    background=response.background,
-                )
-            else:
-                response = await generate_chat_completion(
-                    request,
-                    form_data,
-                    user,
-                    bypass_filter=True,
-                    bypass_system_prompt=bypass_system_prompt,
-                )
-                if not isinstance(response, dict):
-                    return response
-                return {**response, 'selected_model_id': selected_model_id}
-
-        if model.get('pipe'):
-            # Below does not require bypass_filter because this is the only route the uses this function and it is already bypassing the filter
-            return await generate_function_chat_completion(request, form_data, user=user, models=models)
-        if model.get('owned_by') == 'ollama':
-            # Apply before Ollama conversion so tool follow-ups keep the model system prompt
-            if not bypass_system_prompt:
-                model_info = await Models.get_model_by_id(form_data['model'])
-                if model_info:
-                    system = model_info.params.model_dump().get('system')
-                    form_data = await apply_system_prompt_to_body(system, form_data, metadata, user)
-                request.state.bypass_system_prompt = True
-
-            # Using /ollama/api/chat endpoint
-            form_data = convert_chat_completions_payload_to_ollama(form_data)
-            response = await generate_ollama_chat_completion(
-                request=request,
-                form_data=form_data,
-                user=user,
+            response = await dispatch_chat_completion(
+                request,
+                form_data,
+                user,
+                bypass_filter=True,
+                bypass_system_prompt=bypass_system_prompt,
             )
-            if isinstance(response, JSONResponse) and response.status_code >= 400:
+            # Upstream errors come back as a response object.
+            if not isinstance(response, StreamingResponse):
                 return response
-            if form_data.get('stream'):
-                response.headers['content-type'] = 'text/event-stream'
-                return StreamingResponse(
-                    convert_ollama_stream_to_chat_completions(response),
-                    headers=dict(response.headers),
-                    background=response.background,
-                )
-            else:
-                return convert_ollama_response_to_chat_completions(response)
-        else:
-            return await generate_openai_chat_completion(
-                request=request,
-                form_data=form_data,
-                user=user,
+            return StreamingResponse(
+                stream_wrapper(response.body_iterator),
+                media_type='text/event-stream',
+                background=response.background,
             )
+        else:
+            response = await dispatch_chat_completion(
+                request,
+                form_data,
+                user,
+                bypass_filter=True,
+                bypass_system_prompt=bypass_system_prompt,
+            )
+            if not isinstance(response, dict):
+                return response
+            return {**response, 'selected_model_id': selected_model_id, 'strategy': strategy}
+
+    if model.get('pipe'):
+        # Below does not require bypass_filter because this is the only route the uses this function and it is already bypassing the filter
+        return await generate_function_chat_completion(request, form_data, user=user, models=models)
+    if model.get('owned_by') == 'ollama':
+        # Apply before Ollama conversion so tool follow-ups keep the model system prompt
+        if not bypass_system_prompt:
+            model_info = await Models.get_model_by_id(form_data['model'])
+            if model_info:
+                system = model_info.params.model_dump().get('system')
+                form_data = await apply_system_prompt_to_body(system, form_data, metadata, user)
+            request.state.bypass_system_prompt = True
+
+        # Using /ollama/api/chat endpoint
+        form_data = convert_chat_completions_payload_to_ollama(form_data)
+        response = await generate_ollama_chat_completion(
+            request=request,
+            form_data=form_data,
+            user=user,
+        )
+        if form_data.get('stream'):
+            response.headers['content-type'] = 'text/event-stream'
+            return StreamingResponse(
+                convert_ollama_stream_to_chat_completions(response),
+                headers=dict(response.headers),
+                background=response.background,
+            )
+        else:
+            return convert_ollama_response_to_chat_completions(response)
+    else:
+        return await generate_openai_chat_completion(
+            request=request,
+            form_data=form_data,
+            user=user,
+        )
+
+
+async def generate_chat_completion(
+    request: Request,
+    form_data: dict,
+    user: Any,
+    bypass_filter: bool = False,
+    bypass_system_prompt: bool = False,
+):
+    # Read before dispatch; pipes take the metadata and may swap in their base model.
+    model_id = form_data.get('model')
+    task = (form_data.get('metadata') or {}).get('task')
+
+    response = await dispatch_chat_completion(request, form_data, user, bypass_filter, bypass_system_prompt)
+
+    # Task calls never reach the chat response handler, which logs chat replies.
+    if task and isinstance(response, dict):
+        log_model_usage(
+            request,
+            user,
+            response.get('selected_model_id') or model_id,
+            get_response_usage(response),
+            task=task,
+        )
+    return response
 
 
 chat_completion = generate_chat_completion

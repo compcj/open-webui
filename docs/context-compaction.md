@@ -1,8 +1,12 @@
 # 上下文压缩 / Context compaction
 
-Fork 0.13.4+f1 keeps the existing mode on upgrade. Each chat tab has its own temporary scope. A new
+## 0.14 upgrade
+
+V2 keeps full results and allocates from the final request token budget. Off and legacy send at most 100000 characters per ordinary tool result by default. Set `TOOL_OUTPUT_MAX_CHARS=0` to disable clipping. No automatic machine file is created. Distinguish the Status window, input budget, trigger and billable usage. See [the integration decisions](upstream/v0.14.0-decisions.md).
+
+Fork 0.14.0+f1 keeps the existing mode on upgrade. Each chat tab has its own temporary scope. A new
 side chat inherits visible raw history without the parent's selection, checkpoint, steering or Agent
-execution identities. See the [v0.13.4 integration record](upstream/v0.13.4-decisions.md).
+execution identities. See the [v0.14.0 integration record](upstream/v0.14.0-decisions.md).
 
 管理员在 **设置 → 界面 → 上下文压缩** 全局选择模式。工作区模型编辑页的
 **压缩用最大上下文长度**（`meta.context_window`）遵循现有模型编辑权限，随模型导入、导出；

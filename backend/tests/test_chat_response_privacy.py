@@ -34,6 +34,8 @@ def api(monkeypatch):
     router = ast.parse((ROOT / 'routers/chats.py').read_text(encoding='utf-8'))
     selected = {
         'chat_response_for_user',
+        'chat_response',
+        'chat_responses',
         'shared_chat_response',
         'set_message_authors',
         'generate_chat_export_ndjson',
@@ -97,20 +99,29 @@ def api(monkeypatch):
             'publish_event': AsyncMock(),
             'require_chat_import_permission': AsyncMock(),
             'has_folder_write_access': AsyncMock(return_value=True),
-            'has_active_tasks': AsyncMock(return_value=False),
+            'has_active_runs': AsyncMock(return_value=False),
             'has_permission': AsyncMock(return_value=True),
             'get_event_emitter': AsyncMock(return_value=None),
             'Config': SimpleNamespace(get=AsyncMock(return_value={})),
             'filter_allowed_access_grants': AsyncMock(return_value=[]),
             'validate_access_grants': AsyncMock(return_value=[]),
             'AccessGrants': SimpleNamespace(set_access_grants=AsyncMock()),
-            'stop_item_tasks': AsyncMock(return_value={'status': True}),
+            'stop_item_runs': AsyncMock(return_value={'status': True}),
             'build_fork_history': build_fork_history,
             'copy_chat_without_context_state': copy_chat_without_context_state,
             'uuid4': lambda: 'new-chat',
             'is_open_shared_chat': AsyncMock(return_value=True),
             'can_read_shared_chat': AsyncMock(return_value=True),
-            'Tags': SimpleNamespace(ensure_tags_exist=AsyncMock()),
+            'Tags': SimpleNamespace(
+                ensure_tags_exist=AsyncMock(),
+                get_tags_by_resources=AsyncMock(return_value={}),
+                add_tags_to_resources=AsyncMock(),
+            ),
+            'machine_id_of': lambda data: data.get('machine_id'),
+            'normalize_machine_id': lambda data: data,
+            'get_folder_directory': AsyncMock(return_value=None),
+            'require_chat_folder_machine': AsyncMock(),
+            'has_folder_move_access': AsyncMock(return_value=True),
         }
     )
     exec(
@@ -167,9 +178,8 @@ def api(monkeypatch):
     chats = SimpleNamespace(**{name: AsyncMock(return_value=chat) for name in methods})
     chats.has_chat_access = AsyncMock(return_value=True)
     chats.get_messages_map_by_chat_id = AsyncMock(return_value=chat.chat['history']['messages'])
-    chats.get_chats_by_user_id = AsyncMock(
-        side_effect=[SimpleNamespace(items=[chat, chat]), SimpleNamespace(items=[chat])]
-    )
+    chats.get_chat_list_by_user_id = AsyncMock(side_effect=[[chat, chat], [chat]])
+    chats.get_message_by_id_and_message_id = AsyncMock(return_value=messages['owner-user'])
     for name in ('get_chats_by_folder_ids_and_user_id', 'get_archived_chats_by_user_id', 'get_chats'):
         setattr(chats, name, AsyncMock(return_value=[chat]))
     captured = []
@@ -273,8 +283,8 @@ def test_ndjson_export_projects_each_batch_without_altering_server_snapshot(api)
     assert len(result) == 3
     for response in result:
         assert_private(response, 'owner')
-    assert [call.kwargs['skip'] for call in api.Chats.get_chats_by_user_id.await_args_list] == [0, 2]
-    assert all(call.kwargs['db'] is None for call in api.Chats.get_chats_by_user_id.await_args_list)
+    assert [call.kwargs['skip'] for call in api.Chats.get_chat_list_by_user_id.await_args_list] == [0, 2]
+    assert all(call.kwargs.get('db') is None for call in api.Chats.get_chat_list_by_user_id.await_args_list)
     assert api.source.model_dump() == before
 
 

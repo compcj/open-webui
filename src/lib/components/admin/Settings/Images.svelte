@@ -1,4 +1,6 @@
 <script lang="ts">
+	import { getChangedKeys } from '$lib/utils';
+	import ModelSettingsSection from '$lib/components/workspace/Models/ModelSettingsSection.svelte';
 	import { toast } from 'svelte-sonner';
 	import { createEventDispatcher, onMount, getContext } from 'svelte';
 
@@ -23,6 +25,7 @@
 	import AdminSettingField from './AdminSettingField.svelte';
 	import ImageConnection from './Images/ImageConnection.svelte';
 	import ImageConnectionModal from './Images/ImageConnectionModal.svelte';
+	import Videos from './Videos.svelte';
 
 	const dispatch = createEventDispatcher();
 	const i18n: any = getContext('i18n');
@@ -44,7 +47,23 @@
 	let savedConfig: ImagesConfig | null = null;
 	let showAddConnectionModal = false;
 
+	// The Videos section keeps its own config; this page's Save button saves both.
+	let videos: Videos;
+	let videoConfig: any = null;
+	let videoSavedConfig: any = null;
+
+	export let dirty = false;
+	$: dirty =
+		getChangedKeys(
+			savedConfig && { ...savedConfig, ...videoSavedConfig },
+			config && { ...config, ...videoConfig }
+		).length > 0;
+
+	// $i18n.t('settings.admin.images.sections.defaultModels.title')
+	// Settings search reads these keys from the locale file, which i18n:parse cannot see: $i18n.t('settings.admin.images.title')
 	$: settingLabels = {
+		ENABLE_VIDEO_GENERATION: $i18n.t('settings.admin.videos.videoGeneration.label'),
+		VIDEO_GENERATION_DEFAULT_MODEL: $i18n.t('settings.admin.videos.defaultVideoModel.label'),
 		ENABLE_IMAGE_GENERATION: $i18n.t('settings.admin.images.imageGeneration.label'),
 		ENABLE_IMAGE_EDIT: $i18n.t('settings.admin.images.imageEdit.label'),
 		IMAGE_GENERATION_DEFAULT_MODEL: $i18n.t('settings.admin.images.defaultGenerationModel.label'),
@@ -111,11 +130,13 @@
 		if (!config) return;
 
 		loading = true;
-		const res = await save(config);
+		const [res, videoRes] = await Promise.all([save(config), videos?.saveHandler() ?? null]);
 		loading = false;
 
 		if (res) {
 			config = structuredClone(res);
+		}
+		if (res && (videoRes || !videoConfig)) {
 			dispatch('save');
 		}
 	};
@@ -144,14 +165,10 @@
 />
 
 <form class="flex h-full flex-col justify-between text-sm" on:submit|preventDefault={saveHandler}>
-	<h2 class="text-sm font-medium text-gray-900 dark:text-white mb-4">
-		{$i18n.t('settings.admin.images.title')}
-	</h2>
-
-	<div class="flex-1 min-h-0 overflow-y-auto scrollbar-hover pr-1.5">
+	<div class="flex-1 min-h-0 overflow-y-auto scrollbar-hover pe-1.5">
 		{#if config}
 			<div class="flex flex-col">
-				<AdminSettingSection first>
+				<AdminSettingSection title={$i18n.t('Images')} first>
 					<AdminSettingRow
 						label={$i18n.t('settings.admin.images.imageGeneration.label')}
 						description={$i18n.t('settings.admin.images.imageGeneration.description')}
@@ -171,14 +188,14 @@
 					{#if config.ENABLE_IMAGE_GENERATION || config.ENABLE_IMAGE_EDIT}
 						<div>
 							<div class="mb-2 flex items-center justify-between gap-4">
-								<div class="text-xs text-gray-600 dark:text-gray-400">
+								<div class="text-xs text-base-800 dark:text-base-200">
 									{$i18n.t('settings.admin.images.manageImageConnections.label')}
 								</div>
 
 								<Tooltip content={$i18n.t('settings.admin.images.addConnection.label')}>
 									<button
 										aria-label={$i18n.t('settings.admin.images.addConnection.label')}
-										class="flex size-6 items-center justify-center rounded-lg text-gray-400 transition-colors hover:bg-black/5 hover:text-gray-700 dark:text-gray-600 dark:hover:bg-white/5 dark:hover:text-gray-300"
+										class="flex size-6 items-center justify-center rounded-lg text-base-400 transition-colors hover:bg-base-1000/5 hover:text-base-700 dark:text-base-600 dark:hover:bg-base-0/5 dark:hover:text-base-300"
 										on:click={() => {
 											showAddConnectionModal = true;
 										}}
@@ -208,105 +225,111 @@
 							</div>
 						</div>
 					{/if}
+
+					{#if config.ENABLE_IMAGE_GENERATION || config.ENABLE_IMAGE_EDIT}
+						<AdminSettingSection
+							title={$i18n.t('settings.admin.images.sections.defaultModels.title')}
+						>
+							{#if config.ENABLE_IMAGE_GENERATION}
+								<AdminSettingRow
+									label={$i18n.t('settings.admin.images.defaultGenerationModel.label')}
+									description={$i18n.t('settings.admin.images.defaultGenerationModel.description')}
+									let:labelId
+								>
+									<SettingsSelect
+										id={`${labelId}-control`}
+										bind:value={config.IMAGE_GENERATION_DEFAULT_MODEL}
+									>
+										<option value="">{$i18n.t('First available')}</option>
+										{#each generationModelOptions as option (option.value)}
+											<option value={option.value}>{option.label}</option>
+										{/each}
+									</SettingsSelect>
+								</AdminSettingRow>
+								<AdminSettingField
+									label={$i18n.t('Tool Description Suffix')}
+									forId="default-image-generation-description"
+									description={$i18n.t(
+										'Append to the image generation tool description to guide the model when writing image prompts. Leave empty to use the built-in description.'
+									)}
+								>
+									<textarea
+										id="default-image-generation-description"
+										class="w-full rounded-lg bg-gray-50 px-2 py-1 text-xs dark:bg-white/5"
+										bind:value={config.IMAGE_GENERATION_TOOL_DESCRIPTION_SUFFIX}
+									></textarea>
+								</AdminSettingField>
+							{/if}
+
+							{#if config.ENABLE_IMAGE_EDIT}
+								<AdminSettingRow
+									label={$i18n.t('settings.admin.images.defaultEditModel.label')}
+									description={$i18n.t('settings.admin.images.defaultEditModel.description')}
+									let:labelId
+								>
+									<SettingsSelect
+										id={`${labelId}-control`}
+										bind:value={config.IMAGE_EDIT_DEFAULT_MODEL}
+									>
+										<option value="">{$i18n.t('First available')}</option>
+										{#each editModelOptions as option (option.value)}
+											<option value={option.value}>{option.label}</option>
+										{/each}
+									</SettingsSelect>
+								</AdminSettingRow>
+								<AdminSettingField
+									label={$i18n.t('Tool Description Suffix')}
+									forId="default-image-editing-description"
+									description={$i18n.t(
+										'Append to the image editing tool description to guide the model when writing image prompts. Leave empty to use the built-in description.'
+									)}
+								>
+									<textarea
+										id="default-image-editing-description"
+										class="w-full rounded-lg bg-gray-50 px-2 py-1 text-xs dark:bg-white/5"
+										bind:value={config.IMAGE_EDIT_TOOL_DESCRIPTION_SUFFIX}
+									></textarea>
+								</AdminSettingField>
+							{/if}
+						</AdminSettingSection>
+					{/if}
+
+					{#if config.ENABLE_IMAGE_GENERATION}
+						<AdminSettingSection title={$i18n.t('Additional Image Engine Configurations')}>
+							<ImageGenerationEngines
+								bind:engines={config.IMAGE_PROFILES}
+								{generationModelOptions}
+								{editModelOptions}
+							/>
+						</AdminSettingSection>
+						<ModelSettingsSection label={$i18n.t('settings.admin.images.sections.legacy.title')}>
+							<div class="flex flex-col gap-2">
+								<AdminSettingRow
+									label={$i18n.t('settings.admin.images.imagePromptGeneration.label')}
+									description={$i18n.t(
+										'settings.admin.images.imagePromptGeneration.legacyDescription'
+									)}
+									let:labelId
+								>
+									<Switch
+										bind:state={config.ENABLE_IMAGE_PROMPT_GENERATION}
+										ariaLabelledbyId={labelId}
+									/>
+								</AdminSettingRow>
+							</div>
+						</ModelSettingsSection>
+					{/if}
 				</AdminSettingSection>
 
-				{#if config.ENABLE_IMAGE_GENERATION || config.ENABLE_IMAGE_EDIT}
-					<AdminSettingSection
-						title={$i18n.t('settings.admin.images.sections.defaultModels.title')}
-					>
-						{#if config.ENABLE_IMAGE_GENERATION}
-							<AdminSettingRow
-								label={$i18n.t('settings.admin.images.defaultGenerationModel.label')}
-								description={$i18n.t('settings.admin.images.defaultGenerationModel.description')}
-								let:labelId
-							>
-								<SettingsSelect
-									id={`${labelId}-control`}
-									bind:value={config.IMAGE_GENERATION_DEFAULT_MODEL}
-								>
-									<option value="">{$i18n.t('First available')}</option>
-									{#each generationModelOptions as option (option.value)}
-										<option value={option.value}>{option.label}</option>
-									{/each}
-								</SettingsSelect>
-							</AdminSettingRow>
-							<AdminSettingField
-								label={$i18n.t('Tool Description Suffix')}
-								forId="default-image-generation-description"
-								description={$i18n.t(
-									'Append to the image generation tool description to guide the model when writing image prompts. Leave empty to use the built-in description.'
-								)}
-							>
-								<textarea
-									id="default-image-generation-description"
-									class="w-full rounded-lg bg-gray-50 px-2 py-1 text-xs dark:bg-white/5"
-									bind:value={config.IMAGE_GENERATION_TOOL_DESCRIPTION_SUFFIX}
-								></textarea>
-							</AdminSettingField>
-						{/if}
-
-						{#if config.ENABLE_IMAGE_EDIT}
-							<AdminSettingRow
-								label={$i18n.t('settings.admin.images.defaultEditModel.label')}
-								description={$i18n.t('settings.admin.images.defaultEditModel.description')}
-								let:labelId
-							>
-								<SettingsSelect
-									id={`${labelId}-control`}
-									bind:value={config.IMAGE_EDIT_DEFAULT_MODEL}
-								>
-									<option value="">{$i18n.t('First available')}</option>
-									{#each editModelOptions as option (option.value)}
-										<option value={option.value}>{option.label}</option>
-									{/each}
-								</SettingsSelect>
-							</AdminSettingRow>
-							<AdminSettingField
-								label={$i18n.t('Tool Description Suffix')}
-								forId="default-image-editing-description"
-								description={$i18n.t(
-									'Append to the image editing tool description to guide the model when writing image prompts. Leave empty to use the built-in description.'
-								)}
-							>
-								<textarea
-									id="default-image-editing-description"
-									class="w-full rounded-lg bg-gray-50 px-2 py-1 text-xs dark:bg-white/5"
-									bind:value={config.IMAGE_EDIT_TOOL_DESCRIPTION_SUFFIX}
-								></textarea>
-							</AdminSettingField>
-						{/if}
-					</AdminSettingSection>
-				{/if}
-
-				{#if config.ENABLE_IMAGE_GENERATION}
-					<AdminSettingSection title={$i18n.t('Additional Image Engine Configurations')}>
-						<ImageGenerationEngines
-							bind:engines={config.IMAGE_PROFILES}
-							{generationModelOptions}
-							{editModelOptions}
-						/>
-					</AdminSettingSection>
-					<AdminSettingSection title={$i18n.t('settings.admin.images.sections.legacy.title')}>
-						<AdminSettingRow
-							label={$i18n.t('settings.admin.images.imagePromptGeneration.label')}
-							description={$i18n.t('settings.admin.images.imagePromptGeneration.legacyDescription')}
-							let:labelId
-						>
-							<Switch
-								bind:state={config.ENABLE_IMAGE_PROMPT_GENERATION}
-								ariaLabelledbyId={labelId}
-							/>
-						</AdminSettingRow>
-					</AdminSettingSection>
-				{/if}
+				<Videos bind:this={videos} bind:config={videoConfig} bind:savedConfig={videoSavedConfig} />
 			</div>
 		{/if}
 	</div>
 
-	<div class="flex justify-end pt-6 text-sm font-normal">
+	<div class="flex justify-end pt-3 text-sm font-normal">
 		<AdminSettingSaveButton
-			settings={config}
-			{savedConfig}
+			settings={config && { ...config, ...videoConfig }}
+			savedConfig={savedConfig && { ...savedConfig, ...videoSavedConfig }}
 			labels={settingLabels}
 			disabled={loading}
 			{loading}

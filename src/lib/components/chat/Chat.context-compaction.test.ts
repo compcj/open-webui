@@ -1,3 +1,4 @@
+import { machineEventName } from '$lib/utils/machines';
 import { readFileSync } from 'node:fs';
 import { parse } from 'svelte/compiler';
 import { ScriptTarget, transpileModule } from 'typescript';
@@ -21,7 +22,7 @@ const declarations = parse(source)
 const createChat = () => {
 	const toast = { loading: vi.fn(() => 'toast'), success: vi.fn(), error: vi.fn() };
 	const body = `
-		const { toast, mergeCompactionStatus, isVisibleToolResultStatus } = dependencies;
+		const { toast,machineEventName, mergeCompactionStatus, isVisibleToolResultStatus } = dependencies;
 		const isTemporaryContextRpc = () => false, isTemporaryChatId = id => id?.startsWith("temporary:");
   const tabbed = false, autoScrollToBottom = () => {}; const temporaryController = { identity: null, capture: () => () => true, disconnect: () => {} };
   const console = { log: () => {} };
@@ -46,7 +47,7 @@ const createChat = () => {
 			transpileModule(body, {
 				compilerOptions: { target: ScriptTarget.ES2022 }
 			}).outputText
-		)({ toast, ...contextCompaction })
+		)({ toast, machineEventName, ...contextCompaction })
 	};
 };
 const status = (done = false, extra = {}) => ({

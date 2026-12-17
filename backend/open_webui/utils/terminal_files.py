@@ -116,7 +116,7 @@ def add_file_delivery_links(
     if isinstance(temporary, dict) and metadata.get('chat_id') == f'temporary:{temporary.get("id")}':
         payload['temporary_context'] = {key: temporary[key] for key in ('id', 'epoch')}
     reference = _serializer(secret).dumps(payload)
-    base = f'/api/v1/terminals/{quote(server_id, safe="")}/files'
+    base = f'/api/v1/machines/{quote(server_id, safe="")}/files'
     query = urlencode({'ref': reference})
     result.update(owner_id=owner_id, download_url=f'{base}/download?{query}')
     if posixpath.splitext(path)[1].lower() in IMAGE_EXTENSIONS:

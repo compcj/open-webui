@@ -7,6 +7,7 @@ AGENTS.md instructions, and the current user request govern implementation.
 
 | Upstream release | Design and upgrade record                                                      |
 | ---------------- | ------------------------------------------------------------------------------ |
+| v0.14.0          | [Current decisions and upgrade requirements](v0.14.0-decisions.md)             |
 | v0.13.4          | [Fork 0.13.4+f1 decisions and upgrade requirements](v0.13.4-decisions.md)      |
 | v0.13.3          | [Historical decisions, compatibility and validation](v0.13.3-decisions.md)     |
 | v0.12.4          | [Historical decisions, compatibility and validation](v0.12.4-decisions.md)     |
@@ -14,16 +15,16 @@ AGENTS.md instructions, and the current user request govern implementation.
 | v0.12.0          | [Historical decisions, compatibility and validation](v0.12.0-decisions.md)     |
 | v0.11.4          | [Decisions, implementation evidence, and upgrade checks](v0.11.4-decisions.md) |
 
-The target for fork `0.13.4+f1` is official
-`0666e59d26a4d056e0bacee41742486badd71cf8`. See the [17 integration decisions](v0.13.4-decisions.md),
-[fork audit](v0.13.4-fork-audit.md), [file inventory](v0.13.4-fork-files.md) and
-[validation record](v0.13.4-validation.md). The v0.13.3 decision record and its subsequent
+The target for fork `0.14.0+f1` is official
+`f8e9e6cef585b4bb83029d717ac4bef47ddb2a28`. See the [14 integration decisions](v0.14.0-decisions.md),
+[fork audit](v0.14.0-fork-audit.md), [file inventory](v0.14.0-fork-files.md) and
+[validation record](v0.14.0-validation.md). The v0.13.4 and v0.13.3 decision records and their
 provider, temporary-context and cache follow-ups continue to apply wherever the new record preserves them.
 These records are dated snapshots; recompute tree/history comparisons for later work. Earlier
 release records and validation numbers remain historical evidence.
 
 The v0.11.4 [tool citation cache follow-up](v0.11.4-tool-citation-cache-followup.md) changes source
-placement while retaining D05's evidence and numbering policy. Check it alongside the original
+placement. Its frozen evidence rules remain in force. D03 in the 0.14.0 record governs numbering. Check it alongside the original
 release record; it has its own implementation and validation status.
 
 ## Workflow for the next merge

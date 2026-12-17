@@ -32,6 +32,7 @@ async def test_search_dispatch_saved_approval_execution_and_json_reload(pipeline
         get_many=AsyncMock(
             return_value={
                 'chat.tool_search.defer_threshold': 1,
+                'chat.tool_search.list_tools': True,
                 'chat.tool_search.always_loaded': [],
                 'chat.tool_search.defer_builtin_tools': True,
             }
@@ -134,8 +135,8 @@ async def test_search_dispatch_saved_approval_execution_and_json_reload(pipeline
         ast=ast,
         is_saved_chat_id=lambda value: value == 'chat',
         get_updated_tool_function=AsyncMock(side_effect=lambda **kw: kw['function']),
-        build_terminal_file_tool_result=lambda *args: None,
-        terminal_event_handler=AsyncMock(),
+        build_machine_file_tool_result=lambda *args: None,
+        machine_event_handler=AsyncMock(),
         get_event_emitter_and_caller=AsyncMock(return_value=(ns['event_emitter'], None)),
     )
     for _ in range(2):

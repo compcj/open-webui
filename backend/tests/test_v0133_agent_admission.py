@@ -4,6 +4,9 @@ import ast
 import asyncio
 import copy
 import logging
+import time
+from fastapi.responses import JSONResponse
+from open_webui.utils.machines import machine_id_of, normalize_machine_id
 from contextlib import asynccontextmanager
 from pathlib import Path
 from types import SimpleNamespace
@@ -47,7 +50,13 @@ def completion_client(monkeypatch, completion_chat_access):
         discovery,
         'get_models',
         AsyncMock(
-            return_value=[{'id': AGENT, 'agent': {'terminal_id': 'terminal', 'provider': 'codex', 'model': 'model'}}]
+            return_value=[
+                {
+                    'id': AGENT,
+                    'name': 'codex/model',
+                    'agent': {'terminal_id': 'terminal', 'provider': 'codex', 'model': 'model'},
+                }
+            ]
         ),
     )
     monkeypatch.setattr(tool_permissions, 'resolve_tool_approval_mode', AsyncMock(return_value='off'))
@@ -65,6 +74,8 @@ def completion_client(monkeypatch, completion_chat_access):
 
     chat_table = SimpleNamespace(
         get_chat_by_id=AsyncMock(return_value=chat),
+        get_chat_metadata_by_id=AsyncMock(return_value=chat),
+        has_chat_access=AsyncMock(return_value=True),
         get_accessible_chat_by_id=completion_chat_access,
         get_message_by_id_and_message_id=AsyncMock(
             side_effect=lambda _, mid: (
@@ -80,6 +91,13 @@ def completion_client(monkeypatch, completion_chat_access):
     )
     namespace = {
         'app': app,
+        'time': time,
+        'JSONResponse': JSONResponse,
+        'machine_id_of': machine_id_of,
+        'normalize_machine_id': normalize_machine_id,
+        'set_audit_model': lambda *_: None,
+        'get_tether_model': AsyncMock(return_value=None),
+        'BYPASS_ADMIN_ACCESS_CONTROL': True,
         'Request': Request,
         'Depends': Depends,
         'get_verified_user': verified_user,
@@ -238,6 +256,13 @@ def test_terminal_model_discovery_requires_live_chat_read_access(monkeypatch, ch
 
     namespace = {
         'app': app,
+        'time': time,
+        'JSONResponse': JSONResponse,
+        'machine_id_of': machine_id_of,
+        'normalize_machine_id': normalize_machine_id,
+        'set_audit_model': lambda *_: None,
+        'get_tether_model': AsyncMock(return_value=None),
+        'BYPASS_ADMIN_ACCESS_CONTROL': True,
         'Request': Request,
         'Depends': Depends,
         'get_verified_user': verified_user,
@@ -263,7 +288,7 @@ def test_terminal_model_discovery_requires_live_chat_read_access(monkeypatch, ch
     else:
         read_access.assert_not_awaited()
     if allowed:
-        assert agent_models.await_args.args[2] == {'terminal_id': 'terminal', 'chat_id': chat_id}
+        assert agent_models.await_args.args[2] == {'machine_id': 'terminal', 'chat_id': chat_id}
     else:
         agent_models.assert_not_awaited()
 
@@ -275,8 +300,11 @@ async def agent_database(tmp_path, monkeypatch):
 
     @asynccontextmanager
     async def session_context(db=None):
-        async with sessions() as session:
-            yield session
+        if db is not None:
+            yield db
+        else:
+            async with sessions() as session:
+                yield session
 
     monkeypatch.setattr(chats, 'get_async_db', session_context)
     monkeypatch.setattr(chat_messages, 'get_async_db_context', session_context)
@@ -304,7 +332,18 @@ async def seed_agent_chat(sessions, *, placeholder=False):
     history = {'currentId': 'previous', 'messages': {'first-user': user_message, 'previous': previous}}
     async with sessions() as session:
         session.add(
-            Chat(id='chat', user_id=ACTOR.id, title='Agent chat', chat={'history': history}, created_at=1, updated_at=1)
+            Chat(
+                id='chat',
+                user_id=ACTOR.id,
+                title='Agent chat',
+                chat={},
+                current_message_id='previous',
+                created_at=1,
+                updated_at=1,
+            )
+        )
+        chat_messages.ChatMessages.insert_messages(
+            'chat', Chats._history_messages({'history': history}, ACTOR.id), db=session
         )
         await session.commit()
     return user_message
@@ -328,7 +367,7 @@ async def test_two_simultaneous_agent_turns_cannot_create_siblings(agent_databas
     assert len(failures) == 1 and failures[0].status_code == 409, outcomes
     async with agent_database() as session:
         saved = await session.get(Chat, 'chat')
-        history = saved.chat['history']
+        history = {'messages': await chat_messages.ChatMessages.get_messages_map_by_chat_id('chat', db=session)}
         assert len(history['messages']['previous']['childrenIds']) == 1
         assert len(history['messages']) == 4
 

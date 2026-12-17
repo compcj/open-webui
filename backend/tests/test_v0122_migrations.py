@@ -1,4 +1,4 @@
-"""Real SQLite/PostgreSQL upgrade acceptance for the v0.13.3 merge.
+"""Real SQLite/PostgreSQL upgrade acceptance for the v0.14.0 merge.
 
 TEST_POSTGRES_URL opts in using an administrator connection to a disposable test
 server. Each case creates and drops its own database; the named database is never
@@ -18,7 +18,7 @@ import pytest
 import sqlalchemy as sa
 
 ROOT = Path(__file__).resolve().parents[2]
-HEAD = 'a133d11e0001'
+HEAD = 'a140d11e0001'
 FORK_0124 = 'a122d15e0001'
 OFFICIAL_0133 = '9f6c2a8d1b43'
 BASELINES = [None, 'f9a4b2d6c805', 'a120d13e0003', 'b8f2c6d91a04', '0bd252b206fb', FORK_0124, OFFICIAL_0133]
@@ -54,15 +54,17 @@ def migration_config():
     return config
 
 
-def test_v0133_merge_has_one_head_and_expected_parents():
+def test_v0140_merge_has_one_head_and_expected_parents():
     script = ScriptDirectory.from_config(migration_config())
     assert script.get_heads() == [HEAD]
-    assert script.get_revision(HEAD).down_revision == (FORK_0124, OFFICIAL_0133)
+    assert script.get_revision(HEAD).down_revision == ('a133d11e0001', '3b7e1c9a5f20')
+    assert script.get_revision('a133d11e0001').down_revision == (FORK_0124, OFFICIAL_0133)
     assert script.get_revision(FORK_0124).down_revision == ('a120d13e0003', '0bd252b206fb')
-    # The merge itself must never perform business-data writes in either direction.
-    revision = script.get_revision(HEAD).module
-    assert revision.upgrade() is None
-    assert revision.downgrade() is None
+    # Neither merge should mutate business data in either direction.
+    for merge in ('a133d11e0001', HEAD):
+        revision = script.get_revision(merge).module
+        assert revision.upgrade() is None
+        assert revision.downgrade() is None
 
 
 @pytest.fixture(params=['sqlite', 'postgresql'])
@@ -384,6 +386,15 @@ def verify_preserved(connection, original):
         if name == 'auth':
             seeded_ids = {row['id'] for row in before}
             after = [row for row in after if row['id'] in seeded_ids]
+        if name == 'chat' and 'todos' in after[0]:
+            assert before[0].get('tasks') == after[0]['todos']
+            row = connection.execute(sa.select(table(connection, 'chat_message'))).mappings().one()
+            raw = json.loads(RAW_CHAT)['history']['messages']['reply']
+            assert row['id'] == 'chat-reply'
+            for key in ('content', 'sources', 'output'):
+                assert row[key] == raw[key]
+            assert json.loads(after[0]['chat']) == {}
+            before = [{key: value for key, value in item.items() if key not in {'chat', 'tasks'}} for item in before]
         # New provenance columns may be added, but preexisting values may never change.
         assert [{key: row[key] for key in before[0]} for row in after] == before, name
         if name == 'chat_context_checkpoint':
@@ -392,7 +403,8 @@ def verify_preserved(connection, original):
                 assert all(row['source_scope'] is None for row in after)
             else:
                 assert {row['source_scope'] for row in after} == {None, 'saved_history_v1'}
-    assert connection.execute(sa.select(table(connection, 'chat').c.chat)).scalar_one() == RAW_CHAT
+    if 'todos' not in table(connection, 'chat').c:
+        assert connection.execute(sa.select(table(connection, 'chat').c.chat)).scalar_one() == RAW_CHAT
 
 
 def verify_auth(connection):
@@ -515,7 +527,8 @@ def test_real_upgrade_preserves_data_constraints_and_is_idempotent(database, tmp
 
 
 def test_real_canonical_collision_rolls_back_data_and_keeps_old_snapshot(database, tmp_path):
-    # Isolate canonical conversion from already completed official Apps/auth work.
+    # Isolate the historical canonical conversion. At HEAD, upstream history
+    # conversion has its own committed batches before the skill branch runs.
     # SQLite does not roll back the complete multi-revision DDL graph atomically.
     migrate(database, '0bd252b206fb', tmp_path)
     engine = sa.create_engine(database)
@@ -529,12 +542,14 @@ def test_real_canonical_collision_rolls_back_data_and_keeps_old_snapshot(databas
                 )
             )
             before = {name: stored_rows(connection, name) for name in ['skill', 'skill_history', 'auth', 'chat']}
-        failure = migrate(database, HEAD, tmp_path, success=False)
+        failure = migrate(database, 'a133d11e0001', tmp_path, success=False)
         assert 'Skill skill' in failure.stderr and 'SKILL.md' in failure.stderr
         with engine.connect() as connection:
             for name, expected in before.items():
                 assert stored_rows(connection, name) == expected
-            assert HEAD not in connection.exec_driver_sql('SELECT version_num FROM alembic_version').scalars().all()
+            assert not {'a133d11e0001', HEAD}.intersection(
+                connection.exec_driver_sql('SELECT version_num FROM alembic_version').scalars().all()
+            )
     finally:
         engine.dispose()
 

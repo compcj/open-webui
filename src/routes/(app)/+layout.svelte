@@ -3,7 +3,7 @@
 	import { onMount, tick, getContext, setContext } from 'svelte';
 	import type { AppLayoutContext } from '$lib/types';
 
-	import { goto } from '$app/navigation';
+	import { afterNavigate, beforeNavigate, goto, pushState, replaceState } from '$app/navigation';
 	import { page } from '$app/stores';
 	import { fade } from 'svelte/transition';
 
@@ -16,11 +16,11 @@
 	} from '$lib/apis';
 	import { getTools } from '$lib/apis/tools';
 	import { getSkills } from '$lib/apis/skills';
+	import { getFunctions } from '$lib/apis/functions';
 	import { getFolders } from '$lib/apis/folders';
 	import { getSessionUser } from '$lib/apis/auths';
 	import { getBanners } from '$lib/apis/configs';
-	import { getTerminalServers } from '$lib/apis/terminal';
-	import { getUserSettings } from '$lib/apis/users';
+	import { getMachines } from '$lib/apis/machines';
 	import { setAppFontFamily, setTextScale } from '$lib/utils/text-scale';
 
 	import { WEBUI_VERSION, WEBUI_API_BASE_URL, WEBUI_BUILD_CHANNEL } from '$lib/constants';
@@ -35,6 +35,7 @@
 		tools,
 		skills,
 		socket,
+		onSocketRestored,
 		functions,
 		tags,
 		banners,
@@ -44,35 +45,49 @@
 		temporaryChatAllowed,
 		toolServers,
 		temporaryChat,
-		terminalServers,
-		selectedTerminalId,
+		machines,
+		selectedMachineId,
 		showSearch,
 		showSidebar,
 		showTabs,
 		mobile,
 		chatId,
 		chats,
-		folders
+		folders,
+		refreshActivity,
+		refreshActiveFolders
 	} from '$lib/stores';
 
 	import Sidebar from '$lib/components/layout/Sidebar.svelte';
 	import Chat from '$lib/components/chat/Chat.svelte';
 	import { pageTabKey } from '$lib/components/chat/Tabs/tabs';
-	import SettingsModal from '$lib/components/chat/SettingsModal.svelte';
 	import ChangelogModal from '$lib/components/ChangelogModal.svelte';
+	import UserProfileModal from '$lib/components/UserProfileModal.svelte';
 	import AccountPending from '$lib/components/layout/Overlay/AccountPending.svelte';
 	import UpdateInfoToast from '$lib/components/layout/UpdateInfoToast.svelte';
+	import SettingsModal from '$lib/components/chat/SettingsModal.svelte';
 	import Spinner from '$lib/components/common/Spinner.svelte';
 	import { loadKeybindings, matchKeybinding, Shortcut } from '$lib/shortcuts';
 	import { canUseTemporaryChats } from '$lib/utils/settings-access';
+	import { parseSettingsPath, settingsPath } from '$lib/utils/settings-routes';
 
 	const i18n = getContext('i18n');
-	const appLayout = setContext<AppLayoutContext>('appLayout', {});
+	const getUserSettings = getContext<(token: string) => Promise<any>>('getUserSettings');
+	let profileUserId: string | null = null;
+	const appLayout = setContext<AppLayoutContext>('appLayout', {
+		openProfile: (userId) => (profileUserId = userId)
+	});
 
 	let loaded = false;
-	$: routeHasTabs = ['/(app)', '/(app)/c/[id]', '/(app)/folders/[folderId]'].includes(
-		$page.route.id ?? ''
-	);
+	// Settings (including the admin panels) mount on first open, then stay mounted.
+	let settingsRequested = false;
+	$: if ($showSettings) settingsRequested = true;
+	$: routeHasTabs = [
+		'/(app)',
+		'/(app)/c/[id]',
+		'/(app)/folders/[folderId]',
+		'/(app)/teams/[id]'
+	].includes($page.route.id ?? '');
 	$: usePageTabs = !routeHasTabs && !!pageTabKey($page.url);
 
 	let version;
@@ -115,18 +130,18 @@
 			($user?.role === 'admin' ||
 				($user?.role === 'user' && $user.permissions?.features?.direct_tool_servers))
 		);
-	const refreshTerminalServers = async () => {
+	const refreshMachines = async () => {
 		const sequence = ++terminalRefresh;
 		const actor = $user?.id;
 		const token = localStorage.token;
 		const enabled = canLoadPersonalIntegrations();
 		if (!enabled) toolServers.set([]);
 		if (!actor || !token || !$config?.features?.enable_tool_servers) {
-			terminalServers.set([]);
+			machines.set([]);
 			return;
 		}
 		const [system, personal, tools] = await Promise.all([
-			getTerminalServers(token),
+			getMachines(token),
 			enabled ? getPersonalTerminalServers($settings?.terminalServers ?? []) : [],
 			enabled ? getToolServersData($settings?.toolServers ?? []) : []
 		]);
@@ -139,10 +154,10 @@
 			return;
 		const allowed = enabled && canLoadPersonalIntegrations();
 		toolServers.set(allowed ? tools : []);
-		terminalServers.set([
+		machines.set([
 			...system.map((terminal) => ({
 				...terminal,
-				url: `${WEBUI_API_BASE_URL}/terminals/${encodeURIComponent(terminal.id)}`,
+				url: `${WEBUI_API_BASE_URL}/machines/${encodeURIComponent(terminal.id)}`,
 				key: token
 			})),
 			...(allowed ? personal : [])
@@ -175,7 +190,7 @@
 				getBackendConfig().then((value) => config.set(value)),
 				setModels(),
 				setTools(),
-				refreshTerminalServers(),
+				refreshMachines(),
 				getSkills(localStorage.token).then((value) => skills.set(value)),
 				getFolders(localStorage.token)
 					.catch(() => [])
@@ -192,12 +207,10 @@
 	onMount(() => {
 		const socketInstance = $socket;
 		const changed = () => {
-			void refreshTerminalServers().catch((error) =>
-				console.error('Unable to refresh terminals', error)
-			);
+			void refreshMachines().catch((error) => console.error('Unable to refresh terminals', error));
 		};
 		const eventHandler = (event: { data?: { type?: string } }) => {
-			if (event?.data?.type === 'terminals:changed') {
+			if (event?.data?.type === 'machines:changed') {
 				changed();
 				// Tether devices also bring the user's own models and tool servers.
 				void setModels().catch((error) => console.error('Unable to refresh models', error));
@@ -205,10 +218,10 @@
 			} else if (event?.data?.type === 'access:updated') void refreshAccess();
 		};
 		socketInstance?.on('events', eventHandler);
-		socketInstance?.on('connect', changed);
+		const unsubscribe = onSocketRestored(changed);
 		return () => {
 			socketInstance?.off('events', eventHandler);
-			socketInstance?.off('connect', changed);
+			unsubscribe();
 		};
 	});
 
@@ -227,21 +240,84 @@
 		}
 		handledSettingsUrl = urlKey;
 
-		showSettings.set(
+		const tab =
 			requestedSettings.startsWith('admin:') && $user?.role !== 'admin'
 				? 'general'
-				: requestedSettings
-		);
+				: requestedSettings;
+		const itemId = $page.url.searchParams.get('item');
 
+		// Strip the params before opening: opening adds the settings address to history, and
+		// this replace would otherwise overwrite it.
 		const params = new URLSearchParams($page.url.searchParams);
 		params.delete('settings');
+		params.delete('item');
 		const query = params.toString();
 		await goto(`${$page.url.pathname}${query ? `?${query}` : ''}${$page.url.hash}`, {
 			replaceState: true,
 			noScroll: true,
 			keepFocus: true
 		});
+
+		showSettings.set(itemId ? { tab, state: { id: itemId } } : tab);
 	};
+
+	// Settings has its own address. Opening it adds one history entry, switching tabs replaces
+	// it, and closing steps back off it, so Back closes settings in one step.
+	let settingsEntry = false;
+	let settingsOpen = false;
+	let stepBackPending = false;
+	let leavingSettings = false;
+
+	const syncSettingsUrl = (tab: string) => {
+		const path = settingsPath(tab);
+		if (settingsEntry) {
+			// Keep the home page's address if a removed chat moved the page here (see below).
+			if (parseSettingsPath(location.pathname) && location.pathname !== path)
+				replaceState(path, { ...$page.state, settings: true });
+		} else {
+			pushState(path, { ...$page.state, settings: true });
+			// $page only reports this push on the next history change, so record the entry now.
+			settingsEntry = true;
+		}
+	};
+
+	$: onSettingsEntry(!!$page.state.settings);
+	const onSettingsEntry = (entry: boolean) => {
+		if (entry === settingsEntry) return;
+		settingsEntry = entry;
+		if (!entry) {
+			// Left the settings entry: Back, or the step back taken when settings closed.
+			if (stepBackPending) stepBackPending = false;
+			else if ($showSettings) showSettings.set(false);
+		} else if (!$showSettings) {
+			// Forward (or Back) onto a settings entry reopens it on that tab.
+			showSettings.set(parseSettingsPath(location.pathname)?.tab ?? 'general');
+		}
+	};
+
+	$: onSettingsOpen(!!$showSettings);
+	const onSettingsOpen = (open: boolean) => {
+		if (open === settingsOpen) return;
+		settingsOpen = open;
+		if (!open && settingsEntry && !leavingSettings) {
+			// Removing the open chat moves the page under settings onto this entry, and the
+			// entry behind it is that removed chat: stay here and only drop the settings state.
+			if (parseSettingsPath(location.pathname)) {
+				stepBackPending = true;
+				history.back();
+			} else {
+				replaceState('', { ...$page.state, settings: false });
+			}
+		}
+	};
+
+	// Following a link out of settings keeps the settings entry behind it in history.
+	beforeNavigate((navigation) => {
+		if (navigation.type !== 'popstate' && settingsEntry) leavingSettings = true;
+	});
+	afterNavigate(() => {
+		leavingSettings = false;
+	});
 
 	const gotoAuth = async () => {
 		const currentUrl = `${$page.url.pathname}${$page.url.search}`;
@@ -286,31 +362,36 @@
 		}
 
 		clearChatInputStorage();
+		// Requested beside settings. The page is drawn once settings are in;
+		// each of these shows up when it arrives.
+		void setBanners().catch((e) => console.error('Failed to load banners:', e));
+		// The new-chat page lists these under the composer; started now so they're in before it draws.
+		void refreshActivity(localStorage.token);
+		void refreshActiveFolders(localStorage.token);
+		const lists = Promise.all([
+			setTools().catch((e) => console.error('Failed to load tools:', e)),
+			refreshMachines().catch((e) => console.error('Failed to load machines:', e)),
+			// The chat needs these to apply a model's defaults; without them here it
+			// fetches them one after the other during set-up.
+			getFunctions(localStorage.token)
+				.then((value) => functions.set(value))
+				.catch((e) => console.error('Failed to load functions:', e)),
+			getSkills(localStorage.token)
+				.then((value) => skills.set(value))
+				.catch((e) => console.error('Failed to load skills:', e))
+		]);
+		const modelList = getModels(localStorage.token).catch((e) => {
+			console.error('Failed to load models:', e);
+			// Loaded, with nothing to list: null would mean the list is still on its way.
+			return [];
+		});
 		try {
-			await Promise.all([
-				setBanners().catch((e) => console.error('Failed to load banners:', e)),
-				setTools().catch((e) => console.error('Failed to load tools:', e)),
-				setUserSettings(async () => {
-					await setModels().catch((e) => console.error('Failed to load models:', e));
-				})
-			]);
+			await setUserSettings();
 		} catch (e) {
 			console.error('Failed to load user settings:', e);
 			toast.error($i18n.t('Failed to load Interface settings'));
 			return;
 		}
-
-		await refreshTerminalServers().catch((e) => {
-			console.error('Failed to load terminals:', e);
-		});
-		selectedTerminalId.set(
-			$config?.features?.enable_tool_servers &&
-				$terminalServers?.some(
-					(terminal) => (terminal.id || terminal.url) === localStorage.selectedTerminalId
-				)
-				? localStorage.selectedTerminalId
-				: null
-		);
 
 		const setupKeyboardShortcuts = () => {
 			document.addEventListener('keydown', async (event) => {
@@ -459,29 +540,23 @@
 			localStorage.showTabs = value ? 'true' : 'false';
 		});
 
-		// Persist selectedTerminalId across page loads
-		selectedTerminalId.subscribe((value) => {
-			if (!$config?.features?.enable_tool_servers) return;
-			if (value === null) {
-				delete localStorage.selectedTerminalId;
-			} else {
-				localStorage.selectedTerminalId = value;
-			}
-		});
-
 		await tick();
 
 		loaded = true;
-	});
 
-	$: if (
-		loaded &&
-		$selectedTerminalId &&
-		$terminalServers !== null &&
-		!$terminalServers.some((terminal) => terminal.id === $selectedTerminalId)
-	) {
-		selectedTerminalId.set(null);
-	}
+		await lists;
+		// selectedMachineId is the former key.
+		const storedMachineId = localStorage.selectedMachineId ?? localStorage.selectedMachineId;
+		delete localStorage.selectedMachineId;
+		if (storedMachineId) localStorage.selectedMachineId = storedMachineId;
+		selectedMachineId.set(
+			$config?.features?.enable_tool_servers ? (storedMachineId ?? null) : null
+		);
+
+		// Set last: the chat sets itself up once the model list is in, and that set-up
+		// reads tools, machines and the selected machine as well.
+		models.set(await modelList);
+	});
 
 	// `$page.url` must be referenced here: `$:` only tracks variables used in
 	// the statement itself, and reads inside openSettingsFromUrl don't count —
@@ -504,8 +579,11 @@
 	};
 </script>
 
-<SettingsModal bind:show={$showSettings} />
+{#if settingsRequested}
+	<SettingsModal bind:show={$showSettings} onTabChange={syncSettingsUrl} />
+{/if}
 <ChangelogModal bind:show={$showChangelog} />
+<UserProfileModal bind:userId={profileUserId} />
 
 {#if WEBUI_BUILD_CHANNEL === 'main' && version && getReleaseChannels(version).some((channel) => channel.available) && ($settings?.showUpdateToast ?? true)}
 	<div class=" absolute bottom-8 right-8 z-50" in:fade={{ duration: 100 }}>
@@ -522,7 +600,7 @@
 {#if $user}
 	<div class="app relative">
 		<div
-			class=" text-gray-700 dark:text-gray-100 bg-white dark:bg-gray-900 h-screen max-h-[100dvh] overflow-auto flex flex-row justify-end"
+			class=" text-base-700 dark:text-base-100 bg-base-0 dark:bg-base-900 h-screen max-h-[100dvh] overflow-auto flex flex-row justify-end"
 		>
 			{#if !['user', 'admin'].includes($user?.role)}
 				<AccountPending />
@@ -531,7 +609,7 @@
 
 				{#if loaded}
 					<main class="contents">
-						<div id="main-content" tabindex="-1" class="sr-only left-0 top-0"></div>
+						<div id="main-content" tabindex="-1" class="sr-only start-0 top-0"></div>
 						{#if routeHasTabs || usePageTabs}
 							<Chat
 								initialPage={usePageTabs

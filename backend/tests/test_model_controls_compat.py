@@ -509,6 +509,7 @@ def pipe_model_routes():
         ),
         'authorized_model_history': AsyncMock(return_value=stored),
         '_verify_knowledge_file_access': AsyncMock(),
+        '_verify_images': AsyncMock(),
         '_verify_background_image': AsyncMock(),
         '_verify_voice_avatar': AsyncMock(),
         '_verify_version_dependencies': AsyncMock(),
@@ -692,6 +693,9 @@ def test_actual_pipe_model_list_reports_the_effective_canonical_default(default_
     )
     defaults = {'reasoning_effort': 'low'}
     scope = model_default_helpers()
+    from unittest.mock import AsyncMock
+
+    scope.update(LEGACY_CONFIG_KEYS=[], heal_router_models=AsyncMock(return_value=[]))
     scope.update(
         copy=copy,
         log=logging.getLogger(__name__),
@@ -767,6 +771,9 @@ def test_reasoning_string_preservation_keeps_other_custom_json_parameters(conver
 )
 def test_reported_ordinary_model_default_matches_custom_parameter_precedence(global_params, model_params, expected):
     scope = model_default_helpers()
+    from unittest.mock import AsyncMock
+
+    scope.update(LEGACY_CONFIG_KEYS=[], heal_router_models=AsyncMock(return_value=[]))
     original_global, original_model = deepcopy(global_params), deepcopy(model_params)
     assert scope['effective_reasoning_effort'](global_params, model_params) == expected
     assert global_params == original_global

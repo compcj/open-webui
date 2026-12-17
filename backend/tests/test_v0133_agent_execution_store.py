@@ -50,10 +50,7 @@ async def test_agent_claim_is_atomic_and_survives_ordinary_message_writes(tmp_pa
             await connection.run_sync(Chat.__table__.create)
             await connection.run_sync(ChatMessage.__table__.create)
         async with sessions() as session:
-            history = {'messages': {key: {'id': key, 'role': 'assistant', 'done': False} for key in ('a', 'b')}}
-            session.add(
-                Chat(id='chat', user_id='owner', title='Chat', chat={'history': history}, created_at=1, updated_at=1)
-            )
+            session.add(Chat(id='chat', user_id='owner', title='Chat', chat={}, created_at=1, updated_at=1))
             await session.flush()
             for message_id in ('a', 'b'):
                 session.add(
@@ -207,7 +204,8 @@ async def test_agent_claim_is_atomic_and_survives_ordinary_message_writes(tmp_pa
             ]
             assert 'output_retention_blocked' not in reply.meta['agent_execution']
             chat = await session.get(Chat, 'chat')
-            embedded = chat.chat['history']['messages'][message_id]
+            assert 'history' not in chat.chat
+            embedded = (await ChatMessages.get_messages_map_by_chat_id('chat', db=session))[message_id]
             assert embedded['done'] is True
             assert embedded['error'] == reply.error
             assert embedded['output'] == reply.output

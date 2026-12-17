@@ -244,3 +244,51 @@ async def test_rejected_steering_binding_retires_only_its_unstarted_registry_ent
     assert await registry['redis_list_tasks'](redis, 'chat') == ['running']
     effect.assert_not_awaited()
     confirm.assert_not_awaited()
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize('status', ['delivered', 'uncertain'])
+async def test_agent_steering_commits_claim_once_and_holds_files_until_confirmed_exit(steering_database, status):
+    reply = {'role': 'assistant', 'model': 'agent:machine:provider:model', 'done': False, 'parentId': 'u'}
+    async with steering_database() as db:
+        db.add(Chat(id='chat', user_id=ACTOR.id, title='agent', chat={}, created_at=1, updated_at=1))
+        await db.flush()
+        await ChatMessages.upsert_message('r', 'chat', ACTOR.id, reply, db=db)
+        await db.commit()
+    identity = ('chat', 'r', ACTOR.id, 'run')
+    assert await Chats.bind_steering_task(*identity)
+    assert await Chats.claim_agent_execution('chat', 'r', {'user_id': ACTOR.id, 'task_id': 'run'})
+    instruction = {'id': 'held', 'content': 'Steer now'}
+    assert await Chats.enqueue_steering('chat', 'r', ACTOR, instruction)
+    assert not await Chats.claim_agent_steering(*identity)
+    assert await Chats.update_agent_execution('chat', 'r', 'run', state='running')
+    assert not await Chats.claim_agent_steering('chat', 'r', 'other', 'run')
+    assert not await Chats.claim_agent_steering('chat', 'r', ACTOR.id, 'wrong')
+    assert await Chats.claim_agent_steering(*identity) == instruction
+    assert not await Chats.claim_agent_steering(*identity)
+    assert await Chats.settle_agent_steering(*identity, 'held', status)
+    assert not await Chats.settle_agent_steering(*identity, 'held', status)
+    assert await Chats.enqueue_steering('chat', 'r', ACTOR, instruction)
+    assert not await Chats.claim_agent_steering(*identity)
+    assert (await ChatMessages.get_message_by_id('chat-held')).meta['status'] == status
+    assert await Chats.enqueue_steering('chat', 'r', ACTOR, {'id': 'file', 'content': 'Later', 'files': [{'id': 'f'}]})
+    assert not await Chats.claim_agent_steering(*identity)
+    assert not await Chats.publish_steering_output('chat', 'r', 'run', [])
+    assert await Chats.update_agent_execution(
+        'chat',
+        'r',
+        'run',
+        state='completed',
+        output_cursor=0,
+        output_published=True,
+        remote_completed=True,
+        complete_reply=True,
+    )
+    async with Chats._chat_transaction('chat') as (db, chat):
+        assert not await Chats.take_steering_messages(db, chat, 'r', ACTOR.id)
+    assert await Chats.confirm_steering_task(*identity)
+    async with Chats._chat_transaction('chat') as (db, chat):
+        pending = await Chats.take_steering_messages(db, chat, 'r', ACTOR.id)
+        assert [item['id'] for item in pending] == ['file']
+        assert pending[0]['files'] == [{'id': 'f'}]
+        assert 'history' not in chat.chat

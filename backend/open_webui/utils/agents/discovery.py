@@ -3,7 +3,7 @@
 from urllib.parse import urlencode
 
 from open_webui.utils.agents.session import legacy_model_id, model_id
-from open_webui.utils.terminals import MissingTerminalContext, get_terminal_json
+from open_webui.utils.machines import MissingMachineContext, get_machine_json, machine_id_of
 
 
 def resolve_catalog_model(catalog, requested_id):
@@ -11,9 +11,13 @@ def resolve_catalog_model(catalog, requested_id):
     matches = {}
     for model in catalog:
         agent = model.get('agent') or {}
-        if all(isinstance(agent.get(k), str) and agent[k] for k in ('terminal_id', 'provider', 'model')):
+        if (
+            isinstance(machine_id_of(agent), str)
+            and machine_id_of(agent)
+            and all(isinstance(agent.get(k), str) and agent[k] for k in ('provider', 'model'))
+        ):
             if requested_id == model.get('id') or (model.get('legacy_id', legacy_model_id(agent)) == requested_id):
-                identity = (agent['terminal_id'], agent['provider'], agent['model'])
+                identity = (machine_id_of(agent), agent['provider'], agent['model'])
                 matches[identity] = model
     if len(matches) == 1:
         return next(iter(matches.values()))
@@ -48,29 +52,34 @@ def model_controls(model):
 
 
 async def get_models(request, user, metadata, *, provider=None, cwd=None):
-    terminal_id = metadata.get('terminal_id')
-    if not terminal_id:
+    machine_id = machine_id_of(metadata)
+    if not machine_id:
         return []
     try:
         if not cwd:
-            directory = await get_terminal_json(request, user, metadata, '/files/cwd')
+            directory = await get_machine_json(request, user, metadata, '/files/cwd')
             cwd = (directory or {}).get('cwd')
         params = {'provider': provider} if provider else {}
         if cwd:
             params['cwd'] = cwd
         path = '/agents' + ('?' + urlencode(params) if params else '')
-        catalog = await get_terminal_json(request, user, metadata, path)
-    except MissingTerminalContext:
+        catalog = await get_machine_json(request, user, metadata, path)
+    except MissingMachineContext:
         return []
     if not catalog or catalog.get('protocol_version') != 1:
         return []
     models = [
         {
-            'id': model_id({'terminal_id': terminal_id, 'provider': agent['id'], 'model': model['id']}),
+            'id': model_id({'machine_id': machine_id, 'provider': agent['id'], 'model': model['id']}),
             'name': f'{agent["id"]}/{model["id"]}',
-            'owned_by': 'terminal',
+            'owned_by': 'machine',
             'object': 'model',
-            'agent': {'terminal_id': terminal_id, 'provider': agent['id'], 'model': model['id']},
+            'agent': {
+                'machine_id': machine_id,
+                'terminal_id': machine_id,
+                'provider': agent['id'],
+                'model': model['id'],
+            },
             'info': {
                 'params': {'model_controls': model_controls(model)},
                 'meta': {
@@ -95,7 +104,7 @@ async def get_models(request, user, metadata, *, provider=None, cwd=None):
     identities = {}
     for item in models:
         agent = item['agent']
-        identity = (agent['terminal_id'], agent['provider'], agent['model'])
+        identity = (machine_id_of(agent), agent['provider'], agent['model'])
         for candidate in (item['id'], legacy_model_id(agent)):
             identities.setdefault(candidate, set()).add(identity)
     result = {}

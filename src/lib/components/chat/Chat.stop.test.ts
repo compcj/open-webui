@@ -23,20 +23,20 @@ const declarations = parse(source)
 
 const createChat = (stop: () => Promise<unknown>, chatId: string | null = 'chat') => {
 	const dependencies = {
-		stopTasksByChatId: vi.fn(stop),
-		stopTask: vi.fn(stop),
+		cancelRunsByChatId: vi.fn(stop),
+		cancelRun: vi.fn(stop),
 		toast: { error: vi.fn() },
 		submitPrompt: vi.fn(async () => ({ status: 'submitted' })),
 		abort: vi.fn()
 	};
 	const body = `
-		const { stopTasksByChatId, stopTask, toast, submitPrompt, abort } = dependencies;
+		const { cancelRunsByChatId, cancelRun, toast, submitPrompt, abort } = dependencies;
 		const localStorage = { token: 'synthetic-token' };
   const temporaryController = { chatId: null, identity: null, capture: () => () => true };
 		const $user = { id: 'author' }, chat = { user_id: 'author' };
 		let $chatId = chatId;
 		const $temporaryChat = false, isTemporaryChatId = () => false, isSystemOAuthTool = () => true;
-		const stoppingChats = new Map(), processingQueueChats = new Set();
+		const messageStreams={}, canUseMachine=true,$selectedFolder=null; const stoppingChats = new Map(), processingQueueChats = new Set();
 		let $chatRequestQueues = {}, files = [], prompt = 'draft';
 		const chatRequestQueues = { update: (fn) => { $chatRequestQueues = fn($chatRequestQueues); } };
 		const tick = async () => {}, emitTyping = () => {}, embedded = false, agentModelId = undefined;
@@ -52,18 +52,18 @@ const createChat = (stop: () => Promise<unknown>, chatId: string | null = 'chat'
 		const getChatId = async () => $chatId; const $i18n = {t:value=>value};
 		const bridge = { connected: true };
 		const shouldAutoScrollResponse = () => false, scrollToBottom = () => {};
-		let taskIds = ['task'], generating = true, generationController = { abort };
+		let runIds = ['task'], generating = true, generationController = { abort };
 		const history = { currentId: 'reply', messages: {
 			parent: { childrenIds: ['reply'] },
 			reply: { role: 'assistant', user_id: 'author', parentId: 'parent', done: false }
 		}};
 		${declarations}
 		return { stop: stopResponse, sendNow: sendQueuedMessageNow, submit: submitHandler,
-			processQueue: processNextInQueue, history, state: () => ({ taskIds, generating }),
+			processQueue: processNextInQueue, history, state: () => ({ runIds, generating }),
 			queue: () => $chatRequestQueues[chatId],
 			enqueue: () => { $chatRequestQueues[chatId] = [{ id: 'queued', prompt: 'next', files: [] }]; },
-			cancelEvent: () => { history.messages.reply.done = true; taskIds = null; },
-			navigate: (id) => { $chatId = id; history.currentId = 'new-reply'; taskIds = ['new-task']; }
+			cancelEvent: () => { history.messages.reply.done = true; runIds = null; },
+			navigate: (id) => { $chatId = id; history.currentId = 'new-reply'; runIds = ['new-task']; }
 		};
 	`;
 	return {
@@ -82,7 +82,7 @@ describe('stopping a tool response', () => {
 		await chat.stop();
 		expect(chat.history.messages.reply.done).toBe(false);
 		expect(chat.history.messages.reply.bridgeStopping).toBe(false);
-		expect(chat.state()).toEqual({ taskIds: ['task'], generating: true });
+		expect(chat.state()).toEqual({ runIds: ['task'], generating: true });
 		expect(chat.toast.error).toHaveBeenCalledWith('Still stopping');
 		expect(chat.submitPrompt).not.toHaveBeenCalled();
 		expect(chat.abort).not.toHaveBeenCalled();
@@ -94,7 +94,7 @@ describe('stopping a tool response', () => {
 		});
 		await chat.stop();
 		expect(chat.history.messages.reply.done).toBe(false);
-		expect(chat.state().taskIds).toEqual(['task']);
+		expect(chat.state().runIds).toEqual(['task']);
 		expect(chat.toast.error).toHaveBeenCalledWith('Connection failed');
 		expect(chat.submitPrompt).not.toHaveBeenCalled();
 	});
@@ -108,9 +108,12 @@ describe('stopping a tool response', () => {
 		resolve({ status: true });
 		await stopping;
 		expect(chat.history.messages.reply.done).toBe(true);
-		expect(chat.state()).toEqual({ taskIds: null, generating: false });
+		expect(chat.state()).toEqual({ runIds: null, generating: false });
 		expect(chat.abort).toHaveBeenCalledOnce();
-		expect(chat.submitPrompt).toHaveBeenCalledWith('next', []);
+		expect(chat.submitPrompt).toHaveBeenCalledWith('next', [], null, {
+			chatId: 'chat',
+			messageIds: ['queued']
+		});
 	});
 
 	it('retains queued input when send-now cannot stop the current reply', async () => {
@@ -132,7 +135,7 @@ describe('stopping a tool response', () => {
 		chat.history.currentId = 'voice-transcript';
 		expect(await chat.stop(false, 'reply')).toBe(true);
 		expect(chat.history.messages.reply.done).toBe(true);
-		expect(chat.state()).toEqual({ taskIds: null, generating: false });
+		expect(chat.state()).toEqual({ runIds: null, generating: false });
 	});
 
 	it.each(['chat', 'another-chat'])('does not clear newer reply state in %s', async (id) => {
@@ -142,7 +145,7 @@ describe('stopping a tool response', () => {
 		chat.navigate(id);
 		resolve({ status: true });
 		await stopping;
-		expect(chat.state()).toEqual({ taskIds: ['new-task'], generating: true });
+		expect(chat.state()).toEqual({ runIds: ['new-task'], generating: true });
 		expect(chat.abort).not.toHaveBeenCalled();
 	});
 

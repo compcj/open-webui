@@ -49,7 +49,21 @@ class ChatToolFeaturesTests(unittest.TestCase):
         self.patcher.start()
         self.addCleanup(self.patcher.stop)
         self.env = modules['open_webui.env']
+
+        async def permissions(*args):
+            allowed = self.permission.return_value
+            return {
+                'features': {'notes': allowed, 'image_generation': allowed},
+                'chat': {'file_upload': allowed},
+            }
+
         self.namespace = {
+            'get_permissions': permissions,
+            'UserModel': SimpleNamespace,
+            'Files': SimpleNamespace(get_owner_ids_by_file_ids=AsyncMock(return_value={})),
+            'has_access_to_file': AsyncMock(return_value=True),
+            'machine_id_of': lambda data: data.get('machine_id', data.get('terminal_id')),
+            'is_machine_ref': lambda value: value.startswith(('machine:', 'terminal:')),
             'Request': object,
             'ENABLE_TOOLS': False,
             'Config': self.config,
@@ -135,8 +149,16 @@ class ChatToolFeaturesTests(unittest.TestCase):
             self.assertFalse(writes & set(self.tools({'knowledge_write': True})))
             self.model['info']['meta'][key] = {}
 
+    def test_missing_file_and_model_owners_do_not_grant_attachment_access(self):
+        self.model['info']['meta']['knowledge'] = [{'type': 'file', 'id': 'private'}]
+        self.namespace['has_access_to_file'].return_value = False
+        self.assertNotIn('view_file', self.tools({'knowledge': False}))
+        self.namespace['has_access_to_file'].assert_awaited_once()
+
     def test_terminal_import_requires_selected_terminal_and_model_capability(self):
-        self.metadata['terminal_id'] = 'saved'
+        self.metadata['machine_id'] = 'saved'
+        self.assertIn('import_knowledge_terminal_file', self.tools({'knowledge_write': True}))
+        self.metadata = {'terminal_id': 'saved'}
         tools = self.tools({'knowledge_write': True})
         self.assertIn('import_knowledge_terminal_file', tools)
         self.model['info']['meta']['capabilities'] = {'terminal': False}
@@ -159,7 +181,9 @@ class ChatToolFeaturesTests(unittest.TestCase):
         self.assertEqual(set(context['knowledge_ids']), {'model-kb', 'folder-kb', 'chat-kb'})
         self.assertIs(context['enabled'], True)
         # The existing read-only attachment helper keeps its prior file_context semantics.
-        read_scope = self.namespace['get_attached_knowledge'](self.model, self.metadata)
+        read_scope = asyncio.run(
+            self.namespace['get_attached_knowledge'](self.model, self.metadata, SimpleNamespace(**self.user))
+        )
         self.assertEqual({item['id'] for item in read_scope}, {'model-kb', 'folder-kb'})
 
     def test_write_targets_can_be_discovered_and_read_with_both_exec_modes(self):
@@ -183,12 +207,12 @@ class ChatToolFeaturesTests(unittest.TestCase):
     def test_notes_false_wins_in_embedded_chat(self):
         for embedded in (False, True):
             result = self.tools({'notes': False}, embedded)
-            self.assertFalse(set(result) & {'search_notes', 'write_note', 'replace_note_content', 'view_note'})
+            self.assertFalse(set(result) & {'search_notes', 'manage_note', 'view_note'})
 
     def test_explicit_notes_true_obeys_model_config_and_permission_in_embedded_chat(self):
         self.config_values['notes.enable'] = False
-        self.assertNotIn('write_note', self.tools({'notes': True}, True))
-        self.assertIn('write_note', self.tools({}, True))
+        self.assertNotIn('manage_note', self.tools({'notes': True}, True))
+        self.assertIn('manage_note', self.tools({}, True))
 
     def test_memory_requires_global_master_and_model_gates(self):
         self.assertIn('search_memories', self.tools({'memory': True}))
@@ -224,50 +248,52 @@ class ChatToolFeaturesTests(unittest.TestCase):
     def test_each_explicit_category_respects_builtin_capability(self):
         self.model['info']['meta']['capabilities'] = {'builtin_tools': False}
         result = self.tools({'knowledge': True, 'notes': True, 'memory': True}, True)
-        self.assertFalse(set(result) & {'query_knowledge_bases', 'write_note', 'search_memories'})
+        self.assertFalse(set(result) & {'query_knowledge_bases', 'manage_note', 'search_memories'})
 
     def test_notes_obeys_permission_and_category_for_explicit_true(self):
         self.permission.return_value = False
-        self.assertNotIn('write_note', self.tools({'notes': True}, True))
+        self.assertNotIn('manage_note', self.tools({'notes': True}, True))
         self.permission.return_value = True
         self.model['info']['meta']['builtinTools'] = {'notes': False}
-        self.assertNotIn('write_note', self.tools({'notes': True}, True))
+        self.assertNotIn('manage_note', self.tools({'notes': True}, True))
 
     def test_memory_capabilities_category_permission_and_admin(self):
         for setting in ('capabilities', 'builtinTools'):
             self.model['info']['meta'][setting] = {'memory': False}
-            self.assertNotIn('add_memory', self.tools({'memory': True}))
+            self.assertNotIn('update_memory', self.tools({'memory': True}))
             self.model['info']['meta'][setting] = {}
         self.permission.return_value = False
-        self.assertNotIn('add_memory', self.tools({'memory': True}))
+        self.assertNotIn('update_memory', self.tools({'memory': True}))
         self.user['role'] = 'admin'
-        self.assertIn('add_memory', self.tools({'memory': True}))
+        self.assertIn('update_memory', self.tools({'memory': True}))
         self.user['settings']['ui']['memory'] = False
-        self.assertNotIn('add_memory', self.tools({'memory': True}))
+        self.assertNotIn('update_memory', self.tools({'memory': True}))
 
     def test_memory_default_interface_then_global_fallback(self):
         self.user['settings'] = None
-        self.assertIn('add_memory', self.tools({'memory': True}))
+        self.assertIn('update_memory', self.tools({'memory': True}))
         self.config_values['ui.default_interface_settings'] = {'memory': False}
-        self.assertNotIn('add_memory', self.tools({'memory': True}))
+        self.assertNotIn('update_memory', self.tools({'memory': True}))
         self.user['settings'] = {'ui': {'memory': True}}
-        self.assertIn('add_memory', self.tools({'memory': True}))
+        self.assertIn('update_memory', self.tools({'memory': True}))
 
     def test_null_memory_preferences_use_the_same_fallback_as_frontend(self):
         self.user['settings'] = {'ui': {'memory': None}}
         self.config_values['ui.default_interface_settings'] = {'memory': None}
-        self.assertIn('add_memory', self.tools({'memory': True}))
+        self.assertIn('update_memory', self.tools({'memory': True}))
 
     def test_memory_context_skips_database_when_disabled(self):
-        self.namespace['Memories'] = SimpleNamespace(get_memories_by_user_id=AsyncMock())
-        self.namespace['get_content_from_message'] = lambda message: message.get('content', '')
-        extract(BACKEND / 'utils/memory.py', ['add_memory_context', 'recall_memories'], self.namespace)
-        form = {'messages': [{'role': 'user', 'content': 'Remember this'}]}
+        self.namespace['get_memory_folder'] = AsyncMock()
+        self.namespace['recall_memories'] = AsyncMock()
+        self.install_module('open_webui.utils.tool_features', memory_enabled=self.helper.memory_enabled)
+        extract(BACKEND / 'utils/middleware.py', ['preload_memory'], self.namespace)
+        messages = [{'role': 'user', 'content': 'Remember this'}]
         user = SimpleNamespace(id='user-1', model_dump=lambda: self.user)
         self.user['settings']['ui']['memory'] = False
-        result = asyncio.run(self.namespace['add_memory_context'](None, form, user, self.model, {'memory': True}))
-        self.assertIs(result, form)
-        self.namespace['Memories'].get_memories_by_user_id.assert_not_awaited()
+        result = asyncio.run(self.namespace['preload_memory'](None, messages, user, self.model, {'memory': True}))
+        self.assertEqual(result, [])
+        self.namespace['get_memory_folder'].assert_not_awaited()
+        self.namespace['recall_memories'].assert_not_awaited()
 
     def test_memory_background_review_respects_total_switch(self):
         self.namespace['get_content_from_message'] = lambda message: message.get('content', '')
@@ -327,7 +353,7 @@ class ChatToolFeaturesTests(unittest.TestCase):
         self.metadata['note_id'] = 'embedded-note'
         result = self.tools({'knowledge': False, 'notes': False}, True)
         self.assertEqual(asyncio.run(result['view_note']['callable'](note_id='embedded-note')), '{}')
-        self.assertNotIn('write_note', result)
+        self.assertNotIn('manage_note', result)
 
     def test_embedded_note_does_not_change_legacy_knowledge_discovery(self):
         self.metadata['note_id'] = 'embedded-note'
@@ -452,6 +478,7 @@ class ChatToolFeaturesTests(unittest.TestCase):
         self.install_module('open_webui.models.access_grants', AccessGrants=SimpleNamespace(has_access=access))
         self.namespace.update(
             {
+                'has_note_access': access,
                 'Notes': SimpleNamespace(get_note_by_id=AsyncMock(return_value=note)),
                 'Groups': SimpleNamespace(get_groups_by_member_id=AsyncMock(return_value=[])),
                 'JSONCodec': json,
@@ -494,7 +521,12 @@ class ChatToolFeaturesTests(unittest.TestCase):
                 '_has_read_access_to_file': acl,
             }
         )
-        extract(BACKEND / 'tools/builtin.py', ['view_file'], self.namespace)
+        self.install_module('open_webui.models.access_grants', AccessGrants=SimpleNamespace(has_access=acl))
+        self.install_module(
+            'open_webui.models.knowledge',
+            Knowledges=SimpleNamespace(get_knowledges_by_file_id=AsyncMock(return_value=[])),
+        )
+        extract(BACKEND / 'tools/builtin.py', ['view_file', '_view_file_content'], self.namespace)
         self.model['info']['meta']['capabilities'] = {'file_context': False}
         self.metadata['files'] = [{'type': 'file', 'id': 'chat-file'}]
         result = self.tools({'knowledge': False})

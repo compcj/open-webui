@@ -300,6 +300,7 @@ async def test_native_anthropic_discovery_and_verify_use_configured_user_agent(h
     url = 'https://api.anthropic.com/v1'
     namespace = {
         **headers_runtime,
+        'get_session': AsyncMock(return_value=Session()),
         'aiohttp': SimpleNamespace(
             ClientTimeout=lambda **kwargs: None, ClientSession=lambda **kwargs: Session(), ClientError=ConnectionError
         ),

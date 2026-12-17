@@ -10,6 +10,7 @@ from pydantic import BaseModel
 from sqlalchemy.exc import SQLAlchemyError
 from sqlalchemy.ext.asyncio import AsyncSession
 
+from open_webui.utils.machines import machine_id_of
 from open_webui.constants import ERROR_MESSAGES
 from open_webui.env import REDIS_KEY_PREFIX, REDIS_SENTINEL_HOSTS, REDIS_URL, UVICORN_WORKERS
 from open_webui.models.chats import Chats
@@ -245,7 +246,7 @@ async def resolve_tool_call_output(
             raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail='Tool call not found.')
         tool_name = function_call.get('name')
 
-        # Terminal agent requests carry the provider's event; older saved messages call it 'native'.
+        # Machine agent requests carry the provider's event; older saved messages call it 'native'.
         if function_call.get('provider_data') is not None or function_call.get('native') is not None:
             from open_webui.utils.auth import decode_token
 
@@ -453,7 +454,7 @@ async def build_tool_approval_resume_payload(chat_id: str, message_id: str, chat
         'filter_ids': message_meta.get('filter_ids') or None,
         'tool_ids': message_meta.get('tool_ids') or None,
         'skill_ids': message_meta.get('skill_ids') or None,
-        'terminal_id': message_meta.get('terminal_id') or None,
+        'machine_id': machine_id_of(message_meta),
         'features': message_meta.get('features') or {},
         'image_generation_engine_id': message_meta.get('image_generation_engine_id'),
         'variables': message_meta.get('variables') or {},

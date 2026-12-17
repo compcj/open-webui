@@ -1,5 +1,15 @@
 # Agent collaboration guide
 
+## Current integration baseline
+
+The [0.14.0+f1 decision record](docs/upstream/v0.14.0-decisions.md) covers D01–D14 and supersedes older conflicting guidance. Verify official `f8e9e6cef585b4bb83029d717ac4bef47ddb2a28` and both parents before the next merge. Recompute the complete tree and commit comparison, include side branches and working changes, and read the [validation limits](docs/upstream/v0.14.0-validation.md) before drawing conclusions.
+
+- D01–D03. Store saved messages only in `chat_message`. Keep temporary state out of SQL. Use Runs for replies, System Model for background generation, Tasks for projects and Machines for execution. Server chat metadata selects branch or historical reply citation numbering.
+- D04–D06. Preserve full results. Limit only off/legacy provider copies. V2 selects by final tokens. Advertise one `generate_image` tool, enforce the generation/edit pair per operation, and retain four explicitly selected model protocols.
+- D07–D09. Check the actor's machine grant independently of chat access. External MCP is opt-in. Preserve WebUI approvals and durable execution identities on Agent tools. Live text steering needs a matching receipt. Never resend ambiguous delivery.
+- D10–D11. A human approval covers the whole program. Auto still reviews each child. Check each tool and record its identity. Webhooks and automation code require separate opt-ins. Only the owner controls actions and tool grants.
+- D12–D14. Bound home and project instructions to 32 KiB together. Discovery uses separate grants. Enforce the machine user's API path limits for `owui`. SSH installation is administrative. Local installation requires explicit deployment opt-in and a single instance.
+
 This is the shared, tool-neutral instruction source for this repository. Read it before editing.
 It applies to the whole repository. Also read [src/AGENTS.md](src/AGENTS.md) for frontend work and
 [backend/AGENTS.md](backend/AGENTS.md) for backend work; their rules specialize this guide within
@@ -39,11 +49,11 @@ This is an Open WebUI fork: a SvelteKit frontend and a Python FastAPI backend. R
 ## Upstream integration decisions
 
 Before merging another upstream release, read [the merge index](docs/upstream/README.md) and the
-[active v0.13.4 decisions](docs/upstream/v0.13.4-decisions.md). Verify official commit IDs and actual
+[active v0.14.0 decisions](docs/upstream/v0.14.0-decisions.md). Verify official commit IDs and actual
 ancestry rather than relying on local version tags or historical merge plans. Re-check each retained
 behavior against its tests; record new or superseding decisions in a new version record.
 
-For a full fork audit, use the [v0.13.4 difference inventory](docs/upstream/v0.13.4-fork-audit.md)
+For a full fork audit, use the [v0.14.0 difference inventory](docs/upstream/v0.14.0-fork-audit.md)
 as the last dated snapshot, then recompute both the complete upstream-to-HEAD tree diff and all
 reachable fork-only commits, including merged side branches and the dirty working-tree diff.
 Record exact SHAs and shallow-history limits; verify missing history through read-only remote commit
@@ -74,7 +84,7 @@ current rules in scoped guides, rationale in the decision record, and commands i
   Only a server-registered builtin identity receives exact-result processing; snapshot pins do not grant access.
 - Apps default off. Private interactions allow read-only channel members; public replies and message
   updates require live write permission after the App responds. Apply channel feature and group-member checks.
-- The migration head is `a133d11e0001`, joining `a122d15e0001` and `9f6c2a8d1b43`; do not rewrite old revisions.
+- The migration head is `a140d11e0001`, joining `a133d11e0001` and `3b7e1c9a5f20`; do not rewrite old revisions.
 
 ## Reply lifecycle and concurrent models
 
@@ -97,7 +107,7 @@ Keep reply-author permissions for approval and stop. See [chat access and stoppi
 Native tool continuations append new results and their citation context without rebuilding earlier
 system/user messages or file RAG context. Install fixed citation rules before the first request;
 preserve frozen citation text, raw tool output and existing call/result boundaries during replay.
-Citation IDs follow first appearance within the current assistant reply, including approval resumes.
+New saved chats number citations along validated branch ancestry. Unmarked older chats retain first appearance per reply. Approval resumes use the same frozen mapping.
 See [backend rules](backend/AGENTS.md#tool-citation-prefix-contract),
 [verification](docs/DEVELOPMENT.md#tool-citation-cache-verification), and the
 [follow-up decision](docs/upstream/v0.11.4-tool-citation-cache-followup.md).
@@ -325,10 +335,10 @@ publication. Preserve a server-only, byte-charged task-ID retirement ledger agai
 all raw history and selected versions. Control count caps must not become a fixed conversation
 turn limit; unsettled work and active-task retry protection remain intact.
 
-## v0.13.4 integration contracts
+## v0.14.0 integration contracts
 
-- Use `0.13.4+f1` in application, npm, Python and OCI version metadata and `v0.13.4+f1` for GitHub.
-  GHCR uses `0.13.4-f1` and the series tag `0.13.4`, each with its existing variants.
+- Use `0.14.0+f1` in application, npm, Python and OCI version metadata and `v0.14.0+f1` for GitHub.
+  GHCR uses `0.14.0-f1` and the series tag `0.14.0`, each with its existing variants.
 - Personal Direct Connections, Direct Integrations, Direct API Chat and Tether have independent controls.
   Resolve each actor's device models and terminal grants at use time. A chat's access grants confer no terminal grants.
 - Native Agent forks require a verified checkpoint, actor, original saved chat, terminal instance and working
@@ -336,8 +346,8 @@ turn limit; unsettled work and active-task retry protection remain intact.
   switch, defaulting to WebUI review. Rebind unproven model IDs explicitly.
 - Bind steering to the chat owner's own running reply and branch. Resume its queue only after durable raw
   publication and worker-confirmed exit. Retain unsettled approvals and existing temporary-context fences.
-- See [current release decisions](docs/upstream/v0.13.4-decisions.md) and
-  [verification](docs/upstream/v0.13.4-validation.md) for migration, image ACLs and upgrade checks.
+- See [current release decisions](docs/upstream/v0.14.0-decisions.md) and
+  [verification](docs/upstream/v0.14.0-validation.md) for migration, image ACLs and upgrade checks.
 
 ## v0.13.3 integration contracts
 

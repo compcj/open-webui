@@ -1,3 +1,4 @@
+import { machineIdOf } from '$lib/utils/machines';
 import { afterEach, expect, it, vi } from 'vitest';
 import { readFileSync } from 'node:fs';
 import { parse } from 'svelte/compiler';
@@ -26,6 +27,7 @@ function chat(temporary = false) {
 		'open',
 		'receive',
 		'temporary',
+		'machineIdOf',
 		transpileModule(
 			`
 		let $chatId = state.id;
@@ -39,13 +41,13 @@ function chat(temporary = false) {
 		return chatEventHandler;`,
 			{ compilerOptions: { target: ScriptTarget.ES2022 } }
 		).outputText
-	)(state, open, receive.mockResolvedValue(false), temporary);
+	)(state, open, receive.mockResolvedValue(false), temporary, machineIdOf);
 	const event = {
 		chat_id: 'new-chat',
 		message_id: 'reply',
 		data: {
 			type: 'request:open_browser_tab',
-			data: { session_id: 'socket', terminal_id: 'selected' }
+			data: { session_id: 'socket', machine_id: 'selected' }
 		}
 	};
 	return { open, receive, run, state, event };
@@ -97,7 +99,7 @@ it('rechecks the view, actor and selected terminal after browser features load',
 		'terminalFeaturesReady',
 		transpileModule(
 			`
-		const chatId='chat', $selectedTerminalId='selected', $user={id:'alice'}, viewState={status:'ready'}, viewReady=true, supportsBrowser=true;
+		const chatId='chat', $selectedMachineId='selected', $user={id:'alice'}, viewState={status:'ready'}, viewReady=true, supportsBrowser=true;
 		${source.slice(method.start, method.end)}
 		return openBrowserTabForTool;`,
 			{ compilerOptions: { target: ScriptTarget.ES2022 } }
@@ -131,7 +133,7 @@ it('opens one blank session, waits for Chrome, and gives the caller the same tab
 		system: true,
 		context: { chatId: 'chat-1', modelId: null }
 	};
-	const tab = { id: 'panel-1', kind: 'browser' as const, terminalId: 'terminal', label: 'Browser' };
+	const tab = { id: 'panel-1', kind: 'browser' as const, machineId: 'terminal', label: 'Browser' };
 	const entry = {
 		chatId: 'chat-1',
 		state: { schemaVersion: 1, panels: openTab(createTabsState(), tab) },

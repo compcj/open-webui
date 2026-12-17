@@ -186,7 +186,7 @@ async def test_saved_and_temporary_replay_keep_frozen_context_and_reasoning(pipe
     await run_tool(pipeline, 'fetch_url', {'url': 'https://example.test/1'}, 'Original evidence')
     await ns['assemble_results']()
     original = copy.deepcopy(ns['output'])
-    frontend = {'full_output': lambda: original, 'frontend_output': [], 'snapshot': False, 'output_start': 0}
+    frontend = {'full_output': lambda: original, 'frontend_output': [], 'snapshot': False, 'start': 0}
     exec(compile(ast.Module(body=[pipeline.frontend_loop], type_ignores=[]), 'frontend_output', 'exec'), frontend)
     for stored in (original, frontend['frontend_output']):
         serialized = json.loads(json.dumps(stored))

@@ -208,7 +208,7 @@ async def test_native_initial_stream_failure_emits_error_without_dispatch():
         'response': SimpleNamespace(background=None),
         'form_data': {'model': 'test'},
         'request': object(),
-        'user': object(),
+        'user': SimpleNamespace(id='actor'),
         'current_usage': {},
         'log_model_usage': lambda *args: None,
         'continuing': False,
@@ -254,7 +254,7 @@ async def test_nonstream_native_terminal_choices_finalize_save_usage_and_details
     ctx = {
         'form_data': data,
         'request': object(),
-        'user': object(),
+        'user': SimpleNamespace(id='actor'),
         'metadata': {'chat_id': 'saved', 'message_id': 'reply'},
         'events': [],
         'event_emitter': emitter,
@@ -414,7 +414,7 @@ async def test_nonstream_continue_keeps_signed_response_boundaries():
     ctx = {
         'form_data': data,
         'request': object(),
-        'user': object(),
+        'user': SimpleNamespace(id='actor'),
         'metadata': {'chat_id': 'saved', 'message_id': 'reply'},
         'events': [],
         'event_emitter': AsyncMock(),

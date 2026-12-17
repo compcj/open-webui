@@ -47,7 +47,7 @@ async def test_shared_chat_requires_the_participants_own_terminal_grant(monkeypa
     # participant can write the chat, but the owner's session cannot provide an ACL.
     from open_webui.models.chats import Chats
     from open_webui.models.users import UserModel, Users
-    from open_webui.utils import terminals
+    from open_webui.utils import machines as terminals
     from open_webui.utils.agents import session as agent_session
 
     def actor(identity):
@@ -62,7 +62,7 @@ async def test_shared_chat_requires_the_participants_own_terminal_grant(monkeypa
         )
 
     owner, participant = actor('owner'), actor('participant')
-    selector = terminals.template_terminal_id('managed', 'sandbox')
+    selector = terminals.template_machine_id('managed', 'sandbox')
     grants = {owner.id}
 
     async def require_grant(user, resource):
@@ -70,15 +70,16 @@ async def test_shared_chat_requires_the_participants_own_terminal_grant(monkeypa
             raise HTTPException(403, 'Terminal access denied')
 
     stored = {'id': 'managed', 'url': 'https://managed.example.test', 'server_type': 'orchestrator'}
-    chat = SimpleNamespace(user_id=owner.id, chat={'terminal_id': selector}, meta={})
+    chat = SimpleNamespace(id='chat-a', folder_id=None, user_id=owner.id, chat={'terminal_id': selector}, meta={})
     catalog = AsyncMock(return_value={'id': 'sandbox', 'data': {'scope': 'chat'}})
     session = AsyncMock(return_value=None)
     monkeypatch.setattr(terminals, 'ENABLE_TOOL_SERVERS', True)
     monkeypatch.setattr(terminals, 'get_connection', AsyncMock(return_value=stored))
     monkeypatch.setattr(terminals, 'has_connection_write_access', AsyncMock(return_value=False))
-    monkeypatch.setattr(terminals, 'require_terminal_access', require_grant)
+    monkeypatch.setattr(terminals, 'require_machine_access', require_grant)
     monkeypatch.setattr(terminals, 'server_request', catalog)
-    monkeypatch.setattr(Chats, 'get_accessible_chat_by_id', AsyncMock(return_value=chat))
+    monkeypatch.setattr(Chats, 'has_chat_access', AsyncMock(return_value=True))
+    monkeypatch.setattr(Chats, 'get_chat_metadata_by_id', AsyncMock(return_value=chat))
     monkeypatch.setattr(Users, 'get_user_by_id', AsyncMock(return_value=owner))
     monkeypatch.setattr(agent_session, 'get_session', session)
     from open_webui.utils import access_control
@@ -87,18 +88,18 @@ async def test_shared_chat_requires_the_participants_own_terminal_grant(monkeypa
 
     metadata = {'chat_id': 'chat-a'}
     with pytest.raises(HTTPException) as denied:
-        await terminals.find_terminal_connection(participant, selector, metadata)
+        await terminals.find_machine_connection(participant, selector, metadata)
     assert denied.value.status_code == 403
     catalog.assert_not_awaited()
     session.assert_not_awaited()
     grants.add(participant.id)
-    selected = await terminals.find_terminal_connection(participant, selector, metadata)
+    selected = await terminals.find_machine_connection(participant, selector, metadata)
     assert selected['context_id'] == 'chat:chat-a'
     assert selected['terminal_context']['user_id'] == participant.id
     session.assert_awaited_once_with(chat, user_id=participant.id)
     grants.remove(participant.id)
     with pytest.raises(HTTPException) as revoked:
-        await terminals.find_terminal_connection(participant, selector, metadata)
+        await terminals.find_machine_connection(participant, selector, metadata)
     assert revoked.value.status_code == 403
 
 
@@ -237,7 +238,7 @@ async def test_ambiguous_tether_get_tool_is_not_repeated_but_catalog_read_can_re
         'ENABLE_TOOL_SERVERS': True,
         'OPENAPI_HTTP_METHODS': {'get'},
         'aiohttp': aiohttp,
-        'get_terminal_client': tether.get_terminal_client,
+        'get_machine_client': tether.get_terminal_client,
         'RelayInterrupted': tether.RelayInterrupted,
         'partial': partial,
         'AIOHTTP_CLIENT_TIMEOUT_TOOL_SERVER': 5,

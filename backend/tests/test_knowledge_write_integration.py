@@ -16,7 +16,7 @@ import sys
 import uuid
 from pathlib import Path
 from types import ModuleType, SimpleNamespace
-from typing import Optional
+from typing import Any, Optional
 from unittest.mock import AsyncMock
 
 import pytest
@@ -72,7 +72,7 @@ async def isolated_scenario(import_scenario=None):
     # Config imports can start migrations/copy assets; only model-required constants
     # are provided. Config.get/upsert below remain the real database implementation.
     config_module = ModuleType('open_webui.config')
-    config_module.RAG_FILE_CONTENT_SEARCH_MAX_CHARS = 100_000
+    config_module.FILE_CONTENT_SEARCH_MAX_CHARS = 100_000
     config_module.DEFAULT_USER_PERMISSIONS = {}
     sys.modules[config_module.__name__] = config_module
 
@@ -82,11 +82,13 @@ async def isolated_scenario(import_scenario=None):
     from sqlalchemy import update
     from sqlalchemy.ext.asyncio import AsyncSession
     from open_webui.constants import ERROR_MESSAGES
+    from open_webui.env import RETRIEVAL_SOURCE_METADATA_KEYS
     from open_webui.internal.db import Base, async_engine, get_async_db, get_async_db_context, get_async_session
     from open_webui.models.access_grants import AccessGrants
     from open_webui.models.config import Config
     from open_webui.models.files import FileForm, FileMetadataResponse, Files
     from open_webui.models.groups import Groups
+    from open_webui.models.teams import Teams
     from open_webui.models.knowledge import Knowledge, KnowledgeForm, KnowledgeResponse, Knowledges
     from open_webui.models.messages import Messages
     from open_webui.models.users import UserModel, Users
@@ -223,6 +225,8 @@ async def isolated_scenario(import_scenario=None):
         }
     )
     ns = {
+        'Any': Any,
+        'RETRIEVAL_SOURCE_METADATA_KEYS': RETRIEVAL_SOURCE_METADATA_KEYS,
         **{
             name: getattr(fastapi, name)
             for name in [
@@ -255,6 +259,7 @@ async def isolated_scenario(import_scenario=None):
         'ERROR_MESSAGES': ERROR_MESSAGES,
         'EVENTS': events,
         'publish_event': AsyncMock(),
+        'emit_to_users': AsyncMock(),
         'has_access_to_file': has_access_to_file,
         'strict_match_mime_type': strict_match_mime_type,
         'JSONCodec': json,
@@ -325,7 +330,14 @@ async def isolated_scenario(import_scenario=None):
     load_source(
         ns,
         'retrieval/utils.py',
-        {'_content_hash', 'query_doc', 'merge_and_sort_query_results', 'query_collection', 'filter_source_metadata'},
+        {
+            '_content_hash',
+            '_distance_sort_key',
+            'query_doc',
+            'merge_and_sort_query_results',
+            'query_collection',
+            'filter_source_metadata',
+        },
     )
     retrieval_utils = ModuleType('open_webui.retrieval.utils')
     retrieval_utils.__dict__.update(ns)

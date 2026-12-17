@@ -135,7 +135,8 @@ async def acl_database(monkeypatch):
     from sqlalchemy.ext.asyncio import async_sessionmaker, create_async_engine
     from open_webui.internal import db as database
     from open_webui.models.access_grants import AccessGrant
-    from open_webui.models.chats import Chat
+    from open_webui.models.chats import Chat, ChatMessage
+    from open_webui.models.teams import TeamMember
     from open_webui.models.folders import Folder
     from open_webui.models.groups import Group, GroupMember
     from open_webui.models.shared_chats import SharedChat
@@ -145,7 +146,7 @@ async def acl_database(monkeypatch):
     monkeypatch.setattr(database, 'AsyncSessionLocal', sessions)
     try:
         async with engine.begin() as conn:
-            for model in (Chat, SharedChat, AccessGrant, Group, GroupMember, Folder):
+            for model in (Chat, ChatMessage, SharedChat, AccessGrant, Group, GroupMember, TeamMember, Folder):
                 await conn.run_sync(model.__table__.create)
         yield engine, sessions
     finally:
@@ -208,7 +209,7 @@ async def test_stream_acl_reads_only_metadata_and_the_latest_share_mode(
     clean.assert_not_called()
 
     owner = SimpleNamespace(id='owner', role='user')
-    assert (await Chats.get_accessible_chat_by_id('chat-1', owner)).chat == history
+    assert (await Chats.get_accessible_chat_by_id('chat-1', owner)).chat['history']['messages'] == {}
     assert body_reads
     clean.assert_called_once()
 
@@ -259,7 +260,8 @@ async def test_stream_recipient_rechecks_folder_group_and_admin_access(runtime, 
     assert await recipients('chat:chat-1') == []
     async with sessions.begin() as db:
         await db.execute(update(Chat).where(Chat.id == 'chat-1').values(meta={'internal': True}))
-    assert await recipients('chat:chat-1') == ['member']
+    # Internal chat visibility also respects disabled admin access.
+    assert await recipients('chat:chat-1') == []
 
 
 @pytest.mark.asyncio

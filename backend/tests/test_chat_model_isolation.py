@@ -50,13 +50,15 @@ def fanout(monkeypatch, settings, payload_handler, provider):
     )
     wrapper.body = [*setup.body[lookup : lookup + 2], *endpoint.body[start:]]
     running = []
+    exits = []
 
-    async def create_task(redis, process, *, id, task_id, on_complete=None, on_worker_exit=None, before_start=None):
+    async def create_run(redis, process, *, id, run_id, on_complete=None, on_worker_exit=None, before_start=None):
         if before_start:
             await before_start()
         task = asyncio.create_task(process)
         running.append(task)
-        return task_id, task
+        exits.append(on_worker_exit)
+        return run_id, task
 
     config = ModuleType('open_webui.utils.context_compaction_config')
     config.load_compaction_settings = AsyncMock(return_value=settings)
@@ -110,9 +112,9 @@ def fanout(monkeypatch, settings, payload_handler, provider):
         'chat_completion_handler': provider,
         'build_chat_response_context': AsyncMock(return_value={}),
         'process_chat_response': AsyncMock(side_effect=lambda response, ctx: response),
-        'create_task': create_task,
-        'cleanup_task': AsyncMock(),
-        'has_active_tasks': AsyncMock(return_value=True),
+        'create_run': create_run,
+        'cleanup_run': AsyncMock(),
+        'has_active_runs': AsyncMock(return_value=True),
         'get_event_emitter': AsyncMock(return_value=None),
         'publish_chat_failed_event': AsyncMock(),
     }
@@ -130,6 +132,10 @@ def fanout(monkeypatch, settings, payload_handler, provider):
             entries,
         )
         replies = await asyncio.wait_for(asyncio.gather(*running), timeout=10)
+        namespace['cleanup_run'].assert_not_awaited()
+        assert all(exits)
+        for finish in exits:
+            await finish()
         errors = [call.args[2]['error']['content'] for call in writes.call_args_list if 'error' in call.args[2]]
         return result, replies, errors
 
@@ -164,6 +170,8 @@ def inputs(model_ids):
     # Exercise cloning a Request whose State wrapper is already cached.
     request.state.token = object()
     entries = [{'model_id': model_id, 'message_id': f'reply-{i}'} for i, model_id in enumerate(model_ids)]
+    for entry in entries:
+        entry['meta'] = {'run_id': str(uuid4())}
     return request, payload, metadata, entries
 
 
@@ -225,6 +233,7 @@ async def test_comparison_tools_prepare_and_replay_on_each_reply_branch(database
     result, replies, errors = await run(request, payload, metadata, entries)
     assert errors == []
     assert len(result['task_ids']) == len(entries)
+    assert result['run_ids'] == result['task_ids'] == [entry['meta']['run_id'] for entry in entries]
     assert len(replies) == len(entries)
     assert db.raw == original
     for entry, reply in zip(entries, replies):

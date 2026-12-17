@@ -66,7 +66,7 @@ def login_token(request):
 
 
 async def terminal_access(request, user, record):
-    from open_webui.routers.terminals import _http_terminal_context
+    from open_webui.routers.machines import _http_terminal_context
 
     # Reconstitute only the server-held authentication context. The preview page
     # cannot supply user identity, terminal credentials or temporary provenance.
@@ -92,7 +92,7 @@ async def terminal_access(request, user, record):
 
 
 def relay_options(record):
-    from open_webui.routers.terminals import relay_service
+    from open_webui.routers.machines import relay_service
 
     server_id = record.get('server_id') or ''
     return {'service': relay_service(server_id)} if server_id.startswith('tether:') else {}
@@ -700,7 +700,7 @@ async def preview_websocket(scope, receive, send):
             )
             await await_preview_operation(watcher, authorize_preview, ws)
             await await_preview_operation(watcher, upstream.send_str, json.dumps(opening))
-            from open_webui.routers.terminals import relay_from_browser, relay_to_browser
+            from open_webui.routers.machines import relay_from_browser, relay_to_browser
 
             tasks = (
                 asyncio.create_task(relay_from_browser(ws, upstream)),

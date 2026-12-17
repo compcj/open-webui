@@ -7,7 +7,12 @@
 	import localizedFormat from 'dayjs/plugin/localizedFormat';
 
 	import { settings, chatId, WEBUI_NAME, models, config, user as sessionUser } from '$lib/stores';
-	import { convertMessagesToHistory, createMessagesList, getDeepestChildId } from '$lib/utils';
+	import {
+		convertMessagesToHistory,
+		createMessagesList,
+		getDeepestChildId,
+		sanitizeHistory
+	} from '$lib/utils';
 
 	import { getChatByShareId, cloneSharedChatById, forkChatById } from '$lib/apis/chats';
 
@@ -43,7 +48,12 @@
 			messages?: unknown[];
 		};
 	};
+	import { setContext } from 'svelte';
+	import { writable } from 'svelte/store';
 	let chat: SharedChat | null = null;
+	const branchCitations = writable(false);
+	setContext('branch-citations', branchCitations);
+	$: branchCitations.set((chat as any)?.meta?.citation_scope === 'branch');
 	let user = null;
 
 	let title = '';
@@ -122,13 +132,14 @@
 					})
 				: []
 		);
-		await chatId.set(shareId);
 		chat = await getChatByShareId(token, shareId).catch(() => null);
 
 		if (chat?.write_access && chat.id !== shareId) {
 			await goto(`/c/${chat.id}${$page.url.search}`, { replaceState: true });
 			return true;
 		}
+
+		await chatId.set(shareId);
 
 		if (chat) {
 			user = token
@@ -166,7 +177,7 @@
 		const shareId = $page.params.id;
 		if (!canClone || !shareId || forking) return;
 		forking = true;
-		const toastId = toast.loading($i18n.t('Forking chat...'));
+		const toastId = toast.loading($i18n.t('Forking chat...'), { duration: Infinity });
 		try {
 			const result = await forkChatById(
 				localStorage.token,
@@ -175,12 +186,12 @@
 			);
 			if (result?.id) {
 				await goto(`/c/${result.id}`);
-				toast.success($i18n.t('Chat forked'), { id: toastId });
+				toast.success($i18n.t('Chat forked'), { id: toastId, duration: 4000 });
 			} else {
-				toast.error($i18n.t('Failed to fork chat'), { id: toastId });
+				toast.error($i18n.t('Failed to fork chat'), { id: toastId, duration: 4000 });
 			}
 		} catch (error) {
-			toast.error(`${error}`, { id: toastId });
+			toast.error(`${error}`, { id: toastId, duration: 4000 });
 		} finally {
 			forking = false;
 		}
@@ -219,7 +230,7 @@
 
 {#if loaded && chat}
 	<div
-		class="h-screen max-h-[100dvh] w-full flex flex-col text-gray-700 dark:text-gray-100 bg-white dark:bg-gray-900"
+		class="h-screen max-h-[100dvh] w-full flex flex-col text-base-700 dark:text-base-100 bg-base-0 dark:bg-base-900"
 	>
 		<div class="flex flex-col flex-auto justify-center relative">
 			<div
@@ -227,20 +238,20 @@
 				id="messages-container"
 			>
 				<header
-					class="sticky top-0 z-30 mx-auto w-full max-w-[58rem] shrink-0 bg-white px-2 dark:bg-gray-900"
+					class="sticky top-0 z-30 mx-auto w-full max-w-[58rem] shrink-0 bg-base-0 px-2 dark:bg-base-900"
 				>
 					<div
-						class="pointer-events-none absolute inset-x-0 top-full h-10 z-[-1] bg-linear-to-b from-white to-transparent dark:from-gray-900"
+						class="pointer-events-none absolute inset-x-0 top-full h-10 z-[-1] bg-linear-to-b from-base-0 to-transparent dark:from-base-900"
 					></div>
 					<div class="flex items-center gap-3 px-3 py-2">
 						<h1
-							class="min-w-0 truncate text-[0.9375rem] font-normal text-gray-700 dark:text-gray-300"
+							class="min-w-0 truncate text-[0.9375rem] font-normal text-base-700 dark:text-base-300"
 							{title}
 						>
 							{title}
 						</h1>
 						<time
-							class="ms-auto shrink-0 whitespace-nowrap text-xs text-gray-400 dark:text-gray-500"
+							class="ms-auto shrink-0 whitespace-nowrap text-xs text-base-400 dark:text-base-500"
 							datetime={dayjs(chat.chat.timestamp || chat.created_at * 1000)
 								.locale($i18n.language)
 								.toISOString()}
@@ -279,10 +290,10 @@
 
 			{#if canClone}
 				<div
-					class="pointer-events-none absolute inset-x-0 bottom-0 z-10 flex justify-center gap-2 bg-linear-to-t from-white dark:from-gray-900 to-transparent pb-5 pt-10"
+					class="pointer-events-none absolute inset-x-0 bottom-0 z-10 flex justify-center gap-2 bg-linear-to-t from-base-0 dark:from-base-900 to-transparent pb-5 pt-10"
 				>
 					<button
-						class="flex h-7 shrink-0 items-center justify-center gap-1.5 rounded-lg bg-gray-900 px-2.5 text-xs font-normal text-white transition hover:bg-black disabled:opacity-60 dark:bg-gray-100 dark:text-gray-900 dark:hover:bg-white pointer-events-auto"
+						class="flex h-7 shrink-0 items-center justify-center gap-1.5 rounded-lg bg-base-900 px-2.5 text-xs font-normal text-base-0 transition hover:bg-base-1000 disabled:opacity-60 dark:bg-base-100 dark:text-base-900 dark:hover:bg-base-0 pointer-events-auto"
 						on:click={cloneSharedChat}
 					>
 						{$i18n.t('Clone Chat')}

@@ -13,8 +13,8 @@
 	import AccessControl from '$lib/components/workspace/common/AccessControl.svelte';
 	import ConfirmDialog from '$lib/components/common/ConfirmDialog.svelte';
 	import { terminalDiscoveryConfig } from '$lib/utils/skill-discovery';
-	import { getTerminalConfig } from '$lib/apis/terminal';
-	import { verifyTerminalServerConnection } from '$lib/apis/configs';
+	import { getMachineConfig } from '$lib/apis/machines';
+	import { verifyMachineConnection } from '$lib/apis/configs';
 	const i18n = getContext<any>('i18n');
 	export let direct = false;
 	export let show = false;
@@ -71,10 +71,10 @@
 		error = '';
 		try {
 			const type = direct
-				? (await getTerminalConfig(url.trim(), key))
+				? (await getMachineConfig(url.trim(), key))
 					? 'terminal'
 					: null
-				: (await verifyTerminalServerConnection(localStorage.token, { url, key, auth_type })).type;
+				: (await verifyMachineConnection(localStorage.token, { url, key, auth_type })).type;
 			if (!type) throw new Error('Failed to connect to the terminal server');
 			serverType = type;
 			if (announce) toast.success($i18n.t('Server connection verified'));

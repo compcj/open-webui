@@ -93,7 +93,7 @@ def test_compaction_endpoints_require_expected_roles():
     for name in ('get_chat_config', 'set_chat_config'):
         assert 'Depends(get_admin_user)' in ast.unparse(functions[name])
     assert 'Depends(get_verified_user)' in ast.unparse(functions['compact_chat_by_id'])
-    assert 'has_active_tasks' in ast.unparse(functions['compact_chat_by_id'])
+    assert 'has_active_runs' in ast.unparse(functions['compact_chat_by_id'])
     assert 'get_accessible_chat_by_id' in ast.unparse(functions['get_chat_context_usage_by_id'])
     assert 'get_compaction_models' in ast.unparse(functions['get_chat_context_usage_by_id'])
     assert 'check_model_access' in ast.unparse(functions['get_compaction_models'])
@@ -292,9 +292,11 @@ def compaction_app():
             get_messages_map_by_chat_id=AsyncMock(return_value={}),
         ),
         ERROR_MESSAGES=SimpleNamespace(NOT_FOUND='not found'),
-        has_active_tasks=active,
+        has_active_runs=active,
         get_all_models=AsyncMock(),
-        get_user_id_from_session_pool=lambda sid: 'owner' if sid == 'owner-session' else 'stranger',
+        get_user_id_from_session_pool=AsyncMock(
+            side_effect=lambda sid: 'owner' if sid == 'owner-session' else 'stranger'
+        ),
         get_message_list=lambda *args: [],
         check_model_access=model_access,
         compact_chat_branch=compact,

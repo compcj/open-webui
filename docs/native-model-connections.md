@@ -1,9 +1,13 @@
 # 原生模型连接 / Native model connections
 
+## 0.14 upgrade
+
+Use the dedicated Responses entry or explicitly select a protocol. Editing a URL never changes it. New ordinary connections use Chat Completions. Router model selection precedes dispatch and must stay fixed across retries and tool continuations. See [the integration decisions](upstream/v0.14.0-decisions.md).
+
 Personal browser Direct Connections and per-user Tether models can coexist with the four server protocols.
 Duplicate Tether IDs expose source-qualified selections while the provider receives its original ID.
 The selected server protocol still governs budgeting and signed replay. See the
-[v0.13.4 decisions](upstream/v0.13.4-decisions.md).
+[v0.14.0 decisions](upstream/v0.14.0-decisions.md).
 
 ## 配置 / Setup
 

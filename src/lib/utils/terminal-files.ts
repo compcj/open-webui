@@ -2,7 +2,7 @@ import { normalizeDocumentTargetPage } from './documentPreview';
 
 export type TerminalFileDisplay = {
 	chatId: string | null;
-	terminalId: string;
+	machineId: string;
 	path: string;
 	page: number | null;
 	refreshOnly?: boolean;
@@ -18,7 +18,7 @@ export const onTerminalFileDisplay = (listener: (request: TerminalFileDisplay) =
 export const displayTerminalFile = (
 	request: Omit<TerminalFileDisplay, 'page'> & { page?: unknown }
 ) => {
-	if (!request.path || !request.terminalId) return;
+	if (!request.path || !request.machineId) return;
 	const display = {
 		...request,
 		chatId: request.chatId || null,

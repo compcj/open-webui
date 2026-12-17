@@ -21,7 +21,6 @@ from open_webui.utils.chat_id import is_temporary_chat_id
 def runtime(monkeypatch):
     sessions = {'old': {'id': 'author'}, 'new': {'id': 'author'}}
     state = {'access': True, 'author': 'author', 'authenticated': True}
-    chat = SimpleNamespace(user_id='owner')
     storage = ModuleType('open_webui.utils.chat')
     storage.get_temporary_chat = AsyncMock(return_value=None)
     monkeypatch.setitem(sys.modules, storage.__name__, storage)
@@ -43,15 +42,15 @@ def runtime(monkeypatch):
         'get_socket_session_user': AsyncMock(
             side_effect=lambda sid: sessions.get(sid) if state['authenticated'] else None
         ),
-        'get_user_id_from_session_pool': lambda sid: (sessions.get(sid) or {}).get('id'),
-        'get_user_chat_session_id': lambda *args: 'new',
+        'get_user_id_from_session_pool': AsyncMock(side_effect=lambda sid: (sessions.get(sid) or {}).get('id')),
+        'get_user_chat_session_id': AsyncMock(return_value='new'),
         'is_saved_chat_id': lambda cid: cid == 'chat',
         'is_temporary_chat_id': is_temporary_chat_id,
         'get_redis_client': lambda **kwargs: None,
         'Users': SimpleNamespace(get_user_by_id=AsyncMock(return_value=SimpleNamespace(id='author'))),
         'Chats': SimpleNamespace(
-            get_accessible_chat_by_id=AsyncMock(side_effect=lambda *args, **kwargs: chat if state['access'] else None),
-            get_message_by_id_and_message_id=AsyncMock(side_effect=lambda *args: {'user_id': state['author']}),
+            has_chat_access=AsyncMock(side_effect=lambda *args, **kwargs: state['access']),
+            is_reply_author=AsyncMock(side_effect=lambda cid, mid, uid: state['author'] == uid),
         ),
         'sio': SimpleNamespace(call=AsyncMock(return_value={'approved': True}), emit=AsyncMock()),
     }
@@ -242,12 +241,12 @@ async def test_routing_store_outage_after_prompt_returns_retryable_error(runtime
         finally:
             cleaned.set()
 
-    def lookup(sid):
+    async def lookup(sid):
         if shown.is_set() and not during_reconnect:
             raise RedisError('synthetic routing store outage')
         return (runtime.sessions.get(sid) or {}).get('id')
 
-    def reconnect(*args):
+    async def reconnect(*args):
         raise RedisError('synthetic routing store outage')
 
     runtime.ns['get_user_id_from_session_pool'] = lookup

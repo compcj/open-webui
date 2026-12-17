@@ -7,7 +7,7 @@
 
 	const i18n = getContext<Writable<i18nType>>('i18n');
 
-	import { settings, toolServers, terminalServers, user } from '$lib/stores';
+	import { settings, toolServers, machines, user } from '$lib/stores';
 
 	import Spinner from '$lib/components/common/Spinner.svelte';
 	import Tooltip from '$lib/components/common/Tooltip.svelte';
@@ -68,7 +68,7 @@
 		});
 		toolServers.set(toolServersData as any);
 
-		terminalServers.update((current) => [
+		machines.update((current) => [
 			...personalTerminals,
 			...(current ?? []).filter((item) => item.id)
 		]);

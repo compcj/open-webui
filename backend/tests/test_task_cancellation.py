@@ -87,7 +87,7 @@ class RedisDouble:
         return 0
 
 
-def worker(ttl=300):
+def worker(ttl=300, *, prefix='synthetic'):
     path = Path(__file__).parents[1] / 'open_webui/tasks.py'
     tree = ast.parse(path.read_text(encoding='utf-8'))
     # Keep the production state and functions; avoid env/config import side effects.
@@ -100,7 +100,7 @@ def worker(ttl=300):
         'Redis': RedisDouble,
         'JSONCodec': json,
         'dumps_bytes': lambda value: json.dumps(value).encode(),
-        'REDIS_KEY_PREFIX': 'synthetic',
+        'REDIS_KEY_PREFIX': prefix,
         'REDIS_TASK_TTL': ttl,
         'REDIS_RESPONSE_STREAM_TTL': 3600,
         '__name__': __name__,
@@ -209,7 +209,7 @@ async def test_remote_stop_persists_interrupted_tool_and_never_sends_continuatio
         assert streaming_runtime.saved['done'] is True
         output = streaming_runtime.saved['output']
         assert next(item for item in output if item['type'] == 'function_call')['status'] == 'incomplete'
-        assert any(event['type'] == 'chat:tasks:cancel' for event in streaming_runtime.events)
+        assert any(event['type'] == 'chat:runs:cancel' for event in streaming_runtime.events)
         streaming_runtime.ns['generate_chat_completion'].assert_not_awaited()
         streaming_runtime.ns['publish_chat_finished_event'].assert_not_awaited()
     finally:
@@ -334,7 +334,7 @@ def chat_stop_endpoint(ns, chat):
     endpoint.decorator_list = []
     endpoint.args.defaults = [ast.Constant(None)]
     chats_tree = ast.parse((root / 'models/chats.py').read_text(encoding='utf-8'))
-    authors = next(node for node in ast.walk(chats_tree) if getattr(node, 'name', '') == 'filter_task_ids_by_user_id')
+    authors = next(node for node in ast.walk(chats_tree) if getattr(node, 'name', '') == 'filter_run_ids_by_user_id')
     approval_tree = ast.parse((root / 'utils/tool_approval.py').read_text(encoding='utf-8'))
     pending = next(node for node in approval_tree.body if getattr(node, 'name', '') == 'pending_tool_calls')
     module = ast.Module(
@@ -353,13 +353,22 @@ def chat_stop_endpoint(ns, chat):
         get_messages_map_by_chat_id=AsyncMock(return_value=chat.chat['history']['messages']),
         upsert_message_to_chat_by_id_and_message_id=AsyncMock(),
     )
+    from contextlib import asynccontextmanager
+
+    @asynccontextmanager
+    async def edit_message_output(chat_id, message_id):
+        yield chat.chat['history']['messages'].get(message_id)
+
+    ns['Chats'].edit_message_output = edit_message_output
     ns['get_event_emitter'] = AsyncMock(return_value=AsyncMock())
     exec(compile(ast.fix_missing_locations(module), str(root / 'main.py'), 'exec'), ns)
 
     async def filter_authors(chat, user_id, task_ids):
-        return await ns['filter_task_ids_by_user_id'](None, chat, user_id, task_ids)
+        return await ns['filter_run_ids_by_user_id'](None, chat, user_id, task_ids)
 
-    ns['Chats'].filter_task_ids_by_user_id = filter_authors
+    ns['Chats'].filter_run_ids_by_user_id = filter_authors
+    ns['list_run_ids_by_item_id'] = ns['list_task_ids_by_item_id']
+    ns['stop_run'] = ns['stop_task']
     return ns['stop_tasks_by_chat_id_endpoint']
 
 
@@ -396,7 +405,8 @@ async def test_saved_chat_stop_keeps_author_scope_and_reports_any_failure():
 
 @pytest.mark.asyncio
 @pytest.mark.parametrize('retry', [False, True])
-async def test_chat_stop_recovers_author_task_after_expiry_instead_of_finalizing_live_output(retry):
+@pytest.mark.parametrize('field', ['task_id', 'run_id'])
+async def test_chat_stop_recovers_author_task_after_expiry_instead_of_finalizing_live_output(retry, field):
     owner, caller, redis = worker(), worker(), RedisDouble()
     task_id, task = await owner['create_task'](redis, asyncio.Event().wait(), id='chat')
     other_id, other = await owner['create_task'](redis, asyncio.Event().wait(), id='chat')
@@ -405,7 +415,7 @@ async def test_chat_stop_recovers_author_task_after_expiry_instead_of_finalizing
         chat={
             'history': {
                 'messages': {
-                    'reply': {'role': 'assistant', 'user_id': 'member', 'done': False, 'meta': {'task_id': task_id}},
+                    'reply': {'role': 'assistant', 'user_id': 'member', 'done': False, 'meta': {field: task_id}},
                     'other': {'role': 'assistant', 'user_id': 'owner', 'done': False, 'meta': {'task_id': other_id}},
                 }
             }
@@ -460,7 +470,108 @@ async def test_chat_stop_can_still_reject_paused_approval_after_task_acknowledge
         SimpleNamespace(id='author'),
     )
     assert result['status'] is True
-    saved = ns['Chats'].upsert_message_to_chat_by_id_and_message_id.await_args.args[2]
+    saved = chat.chat['history']['messages']['reply']
     assert saved['done'] is True
     assert saved['output'][0]['status'] == 'rejected'
     assert redis.published == []
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    'output', [[], [{'type': 'function_call', 'status': 'pending', 'call_id': 'a', 'approved': True}]]
+)
+async def test_missing_local_run_is_not_confirmation_or_an_approval_rejection(output):
+    ns = worker()
+    message = {'role': 'assistant', 'done': False, 'output': output, 'meta': {'run_id': 'missing'}}
+    chat = SimpleNamespace(user_id='author', chat={'history': {'messages': {'reply': message}}})
+    result = await chat_stop_endpoint(ns, chat)(
+        SimpleNamespace(headers={}, app=SimpleNamespace(state=SimpleNamespace(redis=None))),
+        'chat',
+        SimpleNamespace(id='author'),
+    )
+    assert result['status'] is False
+    assert message['done'] is False
+    assert not output or output[0]['approved']
+    ns['get_event_emitter'].assert_not_awaited()
+
+
+def redis_stop_owner(prefix, entered, enable_poll, cleaning, release):
+    """Own a real run in a separate interpreter without a Pub/Sub subscriber."""
+    import os
+    from redis.asyncio import Redis
+
+    async def run():
+        client = Redis.from_url(os.environ['REDIS_TEST_URL'], decode_responses=True)
+        owner = worker(prefix=prefix)
+
+        async def reply():
+            entered.set()
+            try:
+                await asyncio.Future()
+            finally:
+                cleaning.set()
+                assert await asyncio.to_thread(release.wait, 30)
+
+        _, task = await owner['create_task'](client, reply(), id='chat', task_id='reply')
+        assert await asyncio.to_thread(enable_poll.wait, 30)
+        heartbeat = asyncio.create_task(
+            owner['redis_task_heartbeat'](SimpleNamespace(state=SimpleNamespace(redis=client)))
+        )
+        try:
+            with suppress(asyncio.CancelledError):
+                await task
+            async with asyncio.timeout(10):
+                while owner['tasks']:
+                    await asyncio.sleep(0.01)
+        finally:
+            await finish(heartbeat)
+            await client.aclose()
+
+    asyncio.run(run())
+
+
+@pytest.mark.asyncio
+async def test_real_redis_stop_requires_remote_exit_without_subscription():
+    import multiprocessing
+    import os
+    from redis.asyncio import Redis
+
+    url = os.environ.get('REDIS_TEST_URL')
+    if not url:
+        pytest.skip('Set REDIS_TEST_URL for a real cross-process Redis stop test')
+    context = multiprocessing.get_context('spawn')
+    entered, enable_poll, cleaning, release = (context.Event() for _ in range(4))
+    prefix = 'reply-stop-test-' + uuid4().hex
+    caller = worker(prefix=prefix)
+    client = Redis.from_url(url, decode_responses=True)
+    owner = context.Process(target=redis_stop_owner, args=(prefix, entered, enable_poll, cleaning, release))
+    owner.start()
+    try:
+        assert await asyncio.to_thread(entered.wait, 30)
+        assert await caller['list_task_ids_by_item_id'](client, 'chat') == ['reply']
+        assert not (await caller['stop_task'](client, 'reply'))['status']
+        stop_key = caller['REDIS_TASK_STOP_KEY'] + ':reply'
+        assert await client.get(stop_key) == 'cancelled'
+        await client.delete(caller['REDIS_TASKS_KEY'] + ':reply')
+        assert not await caller['list_task_ids_by_item_id'](client, 'chat')
+        enable_poll.set()
+        assert await asyncio.to_thread(cleaning.wait, 10)
+        assert not (await caller['stop_task'](client, 'reply', allow_missing=True))['status']
+        assert await client.get(stop_key) == 'cancelled'
+        release.set()
+        caller['TASK_STOP_TIMEOUT'] = 10
+        assert (await caller['stop_task'](client, 'reply', allow_missing=True))['status']
+        assert await client.get(stop_key) == 'done'
+        await asyncio.to_thread(owner.join, 10)
+        assert owner.exitcode == 0
+    finally:
+        enable_poll.set()
+        release.set()
+        await asyncio.to_thread(owner.join, 2)
+        if owner.is_alive():
+            owner.terminate()
+            await asyncio.to_thread(owner.join, 5)
+        keys = [key async for key in client.scan_iter(match=prefix + ':*')]
+        if keys:
+            await client.delete(*keys)
+        await client.aclose()

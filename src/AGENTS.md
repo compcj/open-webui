@@ -1,5 +1,15 @@
 # Frontend instructions
 
+## v0.14.0 workspace and API contracts
+
+When a completion assigns a saved chat ID, transfer only queue entries outside the acknowledged submission. Bind this decision to the original chat and entry IDs, preserve later entries even if the text matches, and never dispatch the acknowledged uploads a second time.
+
+Use `/api/v1/machines`, `/api/v1/configs/machines`, `/api/v1/runs`, `/api/v1/chats/{id}/runs` and `/api/v1/system_model`. Project Tasks own `/api/v1/tasks`. Chat checklists use `todos`. Keep run and tab identities separate from temporary leases. A stale stop or partial Agent acknowledgement must never advance another branch or resend text. Show attachment queuing and uncertain delivery.
+
+Render saved citation IDs and paragraph/page offsets. Marked chats inherit only branch ancestors. Historical chats retain reply-local numbering. Status distinguishes window, input budget, trigger and billed usage. Keep the explicit protocol selector and Responses entry. Editing an address leaves protocol unchanged. One image tool supports generation and editing with independently authorized connections, descriptive suffixes and disabled editing.
+
+Keep Settings controls for Tether, Direct Integrations, Direct Connections, Direct API Chat, machine discovery, context modes and preview behavior independent. Teams, project Tasks, webhooks, external MCP and Python actions start disabled. Show operator grants separately from chat sharing. See [integration decisions](../docs/upstream/v0.14.0-decisions.md).
+
 Applies to `src/` and its descendants, together with the [root guide](../AGENTS.md).
 
 ## Work with the existing structure
@@ -88,8 +98,8 @@ Applies to `src/` and its descendants, together with the [root guide](../AGENTS.
 - Image verification uses `POST /api/v1/images/verify` with `{engine, url, key?}`. Keep named engine
   generation/edit settings, descriptions, edit disablement, attachment deduplication, and compact
   image context for replay.
-- Citation cards and inline numbers use the existing `source` events in first-seen order within
-  each assistant reply. Keep tool output's optional `citation_context` and `citation_sources` through
+- Use server-assigned citation numbers along the selected branch of new saved chats. Fall back to
+  reply-local first appearance for unmarked legacy chats. Keep tool output's optional `citation_context` and `citation_sources` through
   save/load, output updates and temporary-chat requests. The backend owns frozen model citation
   text; the frontend must not regenerate it or reorder sources. See the
   [citation follow-up](../docs/upstream/v0.11.4-tool-citation-cache-followup.md).
@@ -251,7 +261,7 @@ Register `knowledge_write` among visible composer controls; hiding it never clea
 See [temporary V2](../docs/temporary-context-v2.md) and
 [current decisions](../docs/upstream/v0.13.3-decisions.md).
 
-## v0.13.4 workspace controls
+## Retained v0.13.4 workspace controls
 
 - Chat tabs own their selected models, draft, running task IDs and temporary context. Persist saved view
   layout only. Project raw history before opening a side conversation. Keep executable Agent, steering,

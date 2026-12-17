@@ -618,7 +618,7 @@ async def _terminal_request_context(request, user, terminal_id, metadata):
 
         connection = await find_terminal_connection(_normalize_user(user), terminal_id, metadata, request=request)
     else:
-        connections = await Config.get('terminal_server.connections', []) or []
+        connections = await Config.get('machines.connections', []) or []
         connection = next((c for c in connections if c.get('id') == terminal_id), None)
     if connection is None:
         raise RuntimeError(f"Terminal server '{terminal_id}' not found")
@@ -661,7 +661,7 @@ async def probe_terminal_environment(request, user, terminal_id, metadata, req) 
 async def sync_skill_files(request, user, terminal_id, metadata, skill_id, files, env) -> str | None:
     """Sync bundled skill files to the terminal; returns the base dir or None."""
     try:
-        from open_webui.utils.tools import execute_tool_server, get_terminal_cwd
+        from open_webui.utils.tools import execute_tool_server, get_machine_cwd
 
         metadata = metadata or {}
         server_data, headers, cookies = await _terminal_request_context(request, user, terminal_id, metadata)
@@ -694,7 +694,7 @@ async def sync_skill_files(request, user, terminal_id, metadata, skill_id, files
         if cached and cached.get('fingerprint') == fingerprint:
             return cached.get('base_dir')
 
-        cwd = await get_terminal_cwd(server_data['url'], headers, cookies)
+        cwd = await get_machine_cwd(server_data['url'], headers, cookies)
         safe_skill_id = re.sub(r'[^A-Za-z0-9_.-]', '_', str(skill_id))
         if cwd:
             base_dir = f'{cwd.rstrip("/")}/.openwebui/skills/{safe_skill_id}'

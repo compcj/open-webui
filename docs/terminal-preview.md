@@ -1,4 +1,4 @@
-# 独立来源终端预览
+# Machines 的独立来源终端预览
 
 Proxy 网页和端口预览通过与主站不同的主机名访问同一 WebUI 后端。默认关闭，管理员在
 **设置 → Integrations** 配置 `TERMINAL_PREVIEW_BASE_URL`，例如 `https://preview.example.com`；
@@ -30,7 +30,11 @@ host-only 范围，不能设为同时覆盖主站与预览的父域；预览网�
 
 ## 票据和请求
 
-登录用户向主站发送 `POST /api/v1/terminals/{server_id}/preview-tickets`：
+v0.14.0 使用主站的 `POST /api/v1/machines/{server_id}/preview-tickets`。
+旧的 `/api/v1/terminals/{server_id}/preview-tickets` 仍可使用。
+已有连接、SSH 托管机器、本机和 Tether 共用票据校验。
+`owui` 隧道、机器管理权限和 MCP 授权都不能代替浏览器登录。
+以下示例为已保存聊天申请端口预览。
 
 ```json
 {
@@ -85,4 +89,4 @@ v0.13.3 验证时的 Open Terminal 0.17.7 配合 websockets 17.4 对未指定子
 禁用配置后入口立即停止授权；关闭并确认活动任务后再协调更换 worker。回滚恢复升级前数据库、
 上传、配置和镜像，不能只把新迁移数据库交给旧版应用。
 
-检查命令见[开发指南](DEVELOPMENT.md)。本版的实际运行结果及未覆盖的真实浏览器/终端场景见[v0.13.4 验收记录](upstream/v0.13.4-validation.md)。
+检查命令见[开发指南](DEVELOPMENT.md)。当前机器配置和隧道限制见[Machines 与 Tether](tether-agents.md)。部署后请实际验证两种主机名上的 HTTP、WebSocket 和撤权行为。

@@ -268,6 +268,7 @@ def image_router(monkeypatch, tmp_path):
         monkeypatch.setitem(sys.modules, spec.name, loaded)
         spec.loader.exec_module(loaded)
 
+    install_module(monkeypatch, 'open_webui.utils.audit', set_audit_model=lambda *args, **kwargs: None)
     router_spec = importlib.util.spec_from_file_location('image_router_under_test', BACKEND / 'routers/images.py')
     router = importlib.util.module_from_spec(router_spec)
     monkeypatch.setitem(sys.modules, router_spec.name, router)

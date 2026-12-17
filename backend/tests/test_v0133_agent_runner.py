@@ -334,14 +334,20 @@ def install_run(runner, provider, *, chat=None, messages=None, execution=None, s
     chat = chat or SimpleNamespace(id='chat', user_id='author', chat={})
     namespace.update(
         PROVIDERS={'codex': provider},
+        JSONCodec=__import__('json'),
+        machine_id_of=lambda d: d.get('machine_id', d.get('terminal_id')),
+        get_tunnel=AsyncMock(return_value=None),
+        MAX_IMAGE_BYTES=10 * 1024 * 1024,
+        IMAGE_TYPES={'image/png'},
+        mimetypes=__import__('mimetypes'),
         RESUMABLE_AT={'codex', 'claude-code'},
         is_saved_chat_id=lambda _: True,
         Output=lambda *args: runner.output,
         copy=copy,
         decode_token=lambda _: signed,
         json=__import__('json'),
-        upload_files_to_terminal=AsyncMock(),
-        get_terminal_json=AsyncMock(return_value={'cwd': '/current'}),
+        upload_files_to_machine=AsyncMock(),
+        get_machine_json=AsyncMock(return_value={'cwd': '/current'}),
         confirm_remote_completion=AsyncMock(),
     )
     load_functions(namespace, 'utils/agents/runner.py', {'run', 'provider_runner'})
@@ -590,9 +596,9 @@ async def test_reviewer_and_attachments_are_bound_to_this_turn(runner, setting, 
         runner.namespace['Chats'].claim_agent_execution.assert_awaited_once()
         assert directory == '/bound'
         assert [f['id'] for f in files] == ['current-file']
-        files[0]['terminal_path'] = '/bound/current-file.txt'
+        files[0]['machine_path'] = '/bound/current-file.txt'
 
-    runner.namespace['upload_files_to_terminal'] = upload
+    runner.namespace['upload_files_to_machine'] = upload
     agent = {'provider': provider_id, 'terminal_id': 'terminal', 'model': 'agent-model'}
     meta = {
         **runner.record,

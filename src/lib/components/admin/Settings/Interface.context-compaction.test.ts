@@ -4,7 +4,7 @@ import { ScriptTarget, transpileModule } from 'typescript';
 import { describe, expect, it, vi } from 'vitest';
 import { isValidToolBudgetPercent } from '$lib/utils/context-compaction';
 
-const source = readFileSync(new URL('./Interface.svelte', import.meta.url), 'utf8');
+const source = readFileSync(new URL('./Features.svelte', import.meta.url), 'utf8');
 const names = new Set([
 	'chatConfig',
 	'taskConfig',
@@ -14,7 +14,8 @@ const names = new Set([
 	'defaultPermissionsPrompt',
 	'toolSearchEmbeddingModel',
 	'readChatConfigMetadata',
-	'updateInterfaceHandler'
+	'updateHandler',
+	'saving'
 ]);
 const declarations = parse(source)
 	.instance!.content.body.flatMap((node: any) => node.declarations ?? [])
@@ -27,12 +28,14 @@ const createForm = () => {
         const { updateChatConfig, isValidToolBudgetPercent } = dependencies;
         const settings = {}, tick = async () => {}; let savedConfig;
         let visibility = {}; const setInterfaceVisibility = async () => ({});
-        const updateTaskConfig = async (_token, config) => config;
+        const adminConfig = {}, updateAdminConfig = async () => ({}), getBackendConfig = async () => ({}), config = {set: () => {}};
         const localStorage = { token: 'synthetic' }, $i18n = { t: text => text };
         const appConfig = { update: () => {} };
         const toast = { error: text => { throw new Error(text); } }, saveHandler = () => {};
         ${declarations}
-        return { config: chatConfig, save: updateInterfaceHandler };
+        chatConfig = {TOOL_SEARCH_ALWAYS_LOADED:[]};
+ readChatConfigMetadata();
+ return { config: chatConfig, save: updateHandler };
     `;
 	return {
 		updateChatConfig,
@@ -62,7 +65,7 @@ describe('admin summary output percentage', () => {
 		async (value) => {
 			const form = createForm();
 			form.config.CONTEXT_COMPACTION_V2_SUMMARY_OUTPUT_PERCENT = value;
-			await expect(form.save()).rejects.toBe(
+			await expect(form.save()).rejects.toThrow(
 				'Summary output percentage must be an integer between 1 and 100.'
 			);
 			expect(form.updateChatConfig).not.toHaveBeenCalled();

@@ -310,3 +310,6 @@ class TerminalTransport:
     async def end_input(self):
         if self.socket:
             await self._send({'type': 'eof'})
+
+
+MachineTransport = TerminalTransport

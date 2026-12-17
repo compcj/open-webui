@@ -344,7 +344,7 @@ async def test_signed_continue_keeps_independent_messages(stream_runtime, stream
         ctx = {
             'request': SimpleNamespace(state=SimpleNamespace()),
             'form_data': {'model': 'test'},
-            'user': SimpleNamespace(),
+            'user': SimpleNamespace(id='actor'),
             'events': [],
             'metadata': {'chat_id': 'saved-chat', 'message_id': 'reply', 'assistant_message_id': 'reply'},
             'assistant_message': previous,

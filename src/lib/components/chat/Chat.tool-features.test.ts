@@ -1,3 +1,4 @@
+import { machineIdOf, metaMachineIdOf } from '$lib/utils/machines';
 import { readFileSync } from 'node:fs';
 import { parse } from 'svelte/compiler';
 import { get, writable } from 'svelte/store';
@@ -30,7 +31,7 @@ const handlers = new Set([
 	'setDefaults',
 	'restoreChatInput',
 	'getFeatures',
-	'isTerminalAvailable'
+	'isMachineAvailable'
 ]);
 const declarations = ast
 	.instance!.content.body.flatMap((node: any) => node.declarations ?? [])
@@ -44,6 +45,8 @@ const createChat = (initialSettings: Record<string, any> = {}) => {
 	const submitHandler = vi.fn();
 	const getTools = vi.fn(async () => []);
 	const dependencies = {
+		machineIdOf,
+		metaMachineIdOf,
 		...preferences,
 		get,
 		writable,
@@ -85,7 +88,7 @@ const createChat = (initialSettings: Record<string, any> = {}) => {
 		let pendingWebSearchPrompt = null, pendingWebSearchSubmission = null, pendingWebSearchToggleModelId;
 		let webSearchConfirmTimeout;
 		let selectedToolIds = [], selectedSkillIds = [], selectedFilterIds = [], pendingOAuthTools = [];
-		let $tools = [], $functions = [], $skills = [], $terminalServers = [];
+		let $tools = [], $functions = [], $skills = [], $machines = [];
 		const tools = { set: value => $tools = value };
 		const functions = { set: value => $functions = value };
 		const skills = { set: value => $skills = value };
@@ -94,9 +97,9 @@ const createChat = (initialSettings: Record<string, any> = {}) => {
 		const chatLoadController = new AbortController(), loading = false;
 		let selectedImageModelId = '', selectedVideoModelId = '', videoGenerationEnabled = false;
 		let defaultsModelIds = [], modelDefaults = null;
-		const $chatId = 'history-chat', $selectedTerminalId = null, $selectedFolder = null;
+		const $chatId = 'history-chat', $selectedMachineId = null, $selectedFolder = null;
 		const history = { currentId: null };
-		const selectedTerminalId = { set: () => {} };
+		const selectedMachineId = { set: () => {} };
 		let settingDefaults = false, $temporaryChat = false, $voiceCall = false;
 		let chatIdProp = 'history-chat', prompt = '', files = [], messageInput;
 		const handleToolApprovalModeChange = async () => {};

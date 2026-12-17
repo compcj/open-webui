@@ -26,7 +26,9 @@ export function getUnrenderedMessageFiles<T extends Attachment>(
 		userName
 	}: { citationsEnabled?: boolean; modelName?: string; userName?: string } = {}
 ): T[] {
-	const attachments = (files ?? []).filter((file) => ['image', 'file'].includes(file.type));
+	const attachments = (files ?? []).filter((file) =>
+		['image', 'video', 'file'].includes(file.type)
+	);
 	if (!renderMarkdown || !attachments.some(isImage)) return attachments;
 
 	const embeddedImages = new Set<string>();

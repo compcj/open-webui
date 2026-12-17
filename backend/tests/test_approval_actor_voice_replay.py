@@ -27,9 +27,10 @@ def request_metadata(params, messages):
         and any(isinstance(key, ast.Constant) and key.value == 'user_id' for key in node.value.keys)
     )
     namespace = dict(
+        machine_id_of=lambda obj: (obj or {}).get('machine_id'),
         copy=copy,
         form_data={'params': copy.deepcopy(params), 'messages': copy.deepcopy(messages)},
-        request=SimpleNamespace(headers={}, state=SimpleNamespace(), client=None),
+        request=SimpleNamespace(headers={}, state=SimpleNamespace(subagent=False), client=None),
         user=SimpleNamespace(id='actor'),
         request_params=params,
         approval_resume=None,

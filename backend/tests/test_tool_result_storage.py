@@ -106,16 +106,20 @@ async def database(tmp_path):
             'sibling': {'id': 'sibling', 'role': 'assistant', 'content': 'other', 'parentId': 'u'},
         }
         async with sessions() as session:
-            await session.execute(
-                chat.insert().values(
-                    id='chat', user_id='owner', chat={'history': {'messages': raw}}, current_message_id='leaf'
-                )
-            )
-            await session.execute(
-                chat.insert().values(
-                    id='other', user_id='other', chat={'history': {'messages': raw}}, current_message_id='leaf'
-                )
-            )
+            await session.execute(chat.insert().values(id='chat', user_id='owner', chat={}, current_message_id='leaf'))
+            await session.execute(chat.insert().values(id='other', user_id='other', chat={}, current_message_id='leaf'))
+            for cid in ('chat', 'other'):
+                for mid, item in raw.items():
+                    await session.execute(
+                        message.insert().values(
+                            id=cid + '-' + mid,
+                            chat_id=cid,
+                            role=item['role'],
+                            parent_id=item.get('parentId'),
+                            content=item.get('content'),
+                            output=item.get('output'),
+                        )
+                    )
             await session.commit()
 
         accessible_users = {'member'}
@@ -163,8 +167,19 @@ def descriptor(db):
 async def edit(db, message_id, **updates):
     db.raw[message_id] = {**db.raw.get(message_id, {'id': message_id}), **updates}
     async with db.sessions() as session:
+        mid = 'chat-' + message_id
+        item = db.raw[message_id]
+        await session.execute(db.message.delete().where(db.message.c.id == mid))
         await session.execute(
-            db.chat.update().where(db.chat.c.id == 'chat').values(chat={'history': {'messages': db.raw}})
+            db.message.insert().values(
+                id=mid,
+                chat_id='chat',
+                role=item['role'],
+                parent_id=item.get('parentId'),
+                content=item.get('content'),
+                output=item.get('output'),
+                meta=item.get('meta'),
+            )
         )
         await session.commit()
 
@@ -297,8 +312,9 @@ async def test_normalized_source_rows_override_legacy_and_sidecar_is_readable(da
     }
     async with db.sessions() as session:
         await session.execute(
-            db.message.insert().values(
-                id='chat-a',
+            db.message.update()
+            .where(db.message.c.id == 'chat-a')
+            .values(
                 chat_id='chat',
                 role='assistant',
                 parent_id='u',

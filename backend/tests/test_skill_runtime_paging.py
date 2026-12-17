@@ -58,8 +58,8 @@ def skill_tools(monkeypatch):
     runtime = ModuleType('open_webui.utils.skills_runtime')
     runtime.openclaw_meta = lambda _: {'source': {'kind': 'test'}}
     runtime.prepare_skills_for_terminal = prepare
-    terminal = ModuleType('open_webui.utils.terminals')
-    terminal.load_terminal_skill = AsyncMock(return_value=None)
+    terminal = ModuleType('open_webui.utils.machines')
+    terminal.load_machine_skill = AsyncMock(return_value=None)
     for module in (models, router, runtime, terminal):
         monkeypatch.setitem(sys.modules, module.__name__, module)
     path = Path(__file__).resolve().parents[1] / 'open_webui/tools/builtin.py'
@@ -77,6 +77,9 @@ def skill_tools(monkeypatch):
     ]
     scope = dict(
         Request=object,
+        is_machine_ref=lambda value: value.startswith(('machine:', 'terminal:')),
+        strip_machine_prefix=lambda value: value.split(':', 1)[-1],
+        machine_id_of=lambda data: data.get('machine_id', data.get('terminal_id')),
         SkillFile=SkillFile,
         SkillFileOperation=SkillFileOperation,
         asyncio=asyncio,
@@ -273,12 +276,12 @@ def test_terminal_search_pages_share_fingerprint_and_reject_changed_source(skill
     from urllib.parse import quote
     from open_webui.utils.skill_files import SKILL_CONTENT_MAX_CHARS
 
-    source = Path(__file__).resolve().parents[1] / 'open_webui/utils/terminals.py'
+    source = Path(__file__).resolve().parents[1] / 'open_webui/utils/machines/__init__.py'
     tree = ast.parse(source.read_text(encoding='utf-8'))
     tree.body = [
         node
         for node in tree.body
-        if isinstance(node, ast.AsyncFunctionDef) and node.name in {'get_terminal_skill', 'load_terminal_skill'}
+        if isinstance(node, ast.AsyncFunctionDef) and node.name in {'get_machine_skill', 'load_machine_skill'}
     ]
     content = '中😀 instructions hit'
     reader = AsyncMock(return_value={'content': content})
@@ -293,12 +296,13 @@ def test_terminal_search_pages_share_fingerprint_and_reject_changed_source(skill
         skill_content_page=skill_content_page,
         bounded_skill_manifest=bounded_skill_manifest,
         skill_overview=skill_overview,
-        get_terminal_json=reader,
+        get_machine_json=reader,
+        machine_id_of=lambda data: data.get('machine_id', data.get('terminal_id')),
     )
     exec(compile(tree, str(source), 'exec'), scope)
-    terminal = sys.modules['open_webui.utils.terminals']
-    terminal.load_terminal_skill = scope['load_terminal_skill']
-    terminal.get_terminal_skill = scope['get_terminal_skill']
+    terminal = sys.modules['open_webui.utils.machines']
+    terminal.load_machine_skill = scope['load_machine_skill']
+    terminal.get_machine_skill = scope['get_machine_skill']
     ctx = context()
     ctx['__metadata__']['view_skill_ids'] = ['terminal:demo']
     first = json.loads(asyncio.run(skill_tools.view_skill('terminal:demo', **ctx)))

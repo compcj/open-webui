@@ -1,3 +1,4 @@
+import { machineIdOf } from '$lib/utils/machines';
 import { readFileSync } from 'node:fs';
 import { parse } from 'svelte/compiler';
 import { ScriptTarget, transpileModule } from 'typescript';
@@ -5,24 +6,24 @@ import { describe, expect, it, vi } from 'vitest';
 const source = readFileSync(new URL('./MessageInput.svelte', import.meta.url), 'utf8');
 const node: any = parse(source)
 	.instance!.content.body.flatMap((node: any) => node.declarations ?? [])
-	.find((node: any) => node.id?.name === 'uploadTerminalFile');
+	.find((node: any) => node.id?.name === 'uploadMachineFile');
 const createUpload = (cwdPending = false) => {
 	const updates = vi.fn(),
 		events = vi.fn(),
 		uploads = vi.fn();
-	const scope = { updates, events, uploads, cwdPending };
-	const code = `const {updates,events,uploads,cwdPending}=scope;
- let chatId='old-chat',$_user={id:'actor'},localStorage={token:'token'},$selectedTerminalId='terminal',terminalUploadAlive=true;
- const $terminalServers=[], $settings={}, getCurrentDirectory=()=>null;
+	const scope = { machineIdOf, updates, events, uploads, cwdPending };
+	const code = `const {machineIdOf,updates,events,uploads,cwdPending}=scope;
+ let chatId='old-chat',$_user={id:'actor'},localStorage={token:'token'},$selectedMachineId='terminal',machineUploadAlive=true;
+ const $machines=[], $settings={}, getCurrentDirectory=()=>null;
  let terminal={configuredUrl:'https://terminal.example',key:'key',context:{modelId:'model-a'}},resolveUpload,resolveCwd;
- const terminalUploadOperations=new WeakMap();const fileItem={terminal_id:'terminal',session_id:'old-chat',file:{},status:'pending',name:'file'};let files=[fileItem];
- const terminalContext=null,$i18n={t:x=>x},toast={error:()=>{}},onUpdate=updates;
- const getFilesystemUploadTerminal=()=>terminal,isSavedChatId=()=>true;
+ const machineUploadOperations=new WeakMap();const fileItem={machine_id:'terminal',session_id:'old-chat',file:{},status:'pending',name:'file'};let files=[fileItem];
+ const machineContext=null,$i18n={t:x=>x},toast={error:()=>{}},onUpdate=updates;
+ const getFilesystemUploadMachine=()=>terminal,isSavedChatId=()=>true;
  const getCwd=()=>cwdPending?new Promise(resolve=>resolveCwd=resolve):Promise.resolve({cwd:'/old/'});
- const uploadNewFileToTerminal=(...args)=>{uploads(...args);return new Promise(resolve=>resolveUpload=resolve);};
+ const uploadNewFileToMachine=(...args)=>{uploads(...args);return new Promise(resolve=>resolveUpload=resolve);};
  const showFileNavDir={set:events};
  const ${source.slice(node.start, node.end)};
- return {run:()=>uploadTerminalFile(fileItem,'old-chat'),state:()=>fileItem,finish:()=>resolveUpload({path:'/old/private.txt'}),cwd:()=>resolveCwd({cwd:'/old/'}),change:kind=>{if(kind==='chat')chatId='new-chat';if(kind==='terminal')$selectedTerminalId='other';if(kind==='account')$_user={id:'other'};if(kind==='token')localStorage.token='other';if(kind==='credential')terminal={...terminal,key:'other'};if(kind==='model')terminal={...terminal,context:{modelId:'other'}};if(kind==='server')terminal={...terminal,configuredUrl:'other'};if(kind==='remove')files=[];if(kind==='destroy')terminalUploadAlive=false;}};`;
+ return {run:()=>uploadMachineFile(fileItem,'old-chat'),state:()=>fileItem,finish:()=>resolveUpload({path:'/old/private.txt'}),cwd:()=>resolveCwd({cwd:'/old/'}),change:kind=>{if(kind==='chat')chatId='new-chat';if(kind==='terminal')$selectedMachineId='other';if(kind==='account')$_user={id:'other'};if(kind==='token')localStorage.token='other';if(kind==='credential')terminal={...terminal,key:'other'};if(kind==='model')terminal={...terminal,context:{modelId:'other'}};if(kind==='server')terminal={...terminal,configuredUrl:'other'};if(kind==='remove')files=[];if(kind==='destroy')machineUploadAlive=false;}};`;
 	return {
 		...new Function(
 			'scope',
@@ -36,15 +37,15 @@ const createUpload = (cwdPending = false) => {
 describe('filesystem uploads are opt-in per connection', () => {
 	const getter = parse(source)
 		.instance!.content.body.flatMap((node: any) => node.declarations ?? [])
-		.find((node: any) => node.id?.name === 'getFilesystemUploadTerminal');
+		.find((node: any) => node.id?.name === 'getFilesystemUploadMachine');
 	const select = new Function(
-		'resolveTerminalTarget',
+		'resolveMachineTarget',
 		transpileModule(
 			`
-		const terminalSelectionEnabled = true, selectedModels = ['m'], localStorage = {token: 'token'};
+		const machineSelectionEnabled = true, selectedModels = ['m'], localStorage = {token: 'token'};
 		const temporaryContext = {terminalCredential: () => ({token:'scoped'})};
 		const ${source.slice(getter.start, getter.end)};
-		return getFilesystemUploadTerminal;
+		return getFilesystemUploadMachine;
 	`,
 			{ compilerOptions: { target: ScriptTarget.ES2022 } }
 		).outputText

@@ -235,6 +235,7 @@ async def _import(knowledge_id, location, filename, source_type, request, actor,
         metadata = dict(metadata or {})
         terminal_binding = None
         if source_type == 'terminal':
+            metadata['terminal_id'] = metadata.get('machine_id', metadata.get('terminal_id'))
             terminal_path(location)
             if context.get('terminal_enabled') is not True:
                 raise ImportSourceError('Terminal capability is disabled for this request')

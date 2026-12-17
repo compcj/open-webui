@@ -21,7 +21,7 @@ def runtime(monkeypatch):
     config = SimpleNamespace(get=AsyncMock(return_value=[]), get_many=AsyncMock(return_value={}), direct=True)
 
     def config_value(key, default=None):
-        if key == 'terminal_server.connections':
+        if key == 'machines.connections':
             return config.get.return_value
         if key == 'direct.integrations.enable':
             return config.direct
@@ -30,14 +30,14 @@ def runtime(monkeypatch):
     config.get.side_effect = config_value
 
     async def get_terminal_connections(user):
-        return await config.get('terminal_server.connections', [])
+        return await config.get('machines.connections', [])
 
     access = AsyncMock(return_value=False)
     permission = AsyncMock(return_value=True)
     for name, values in {
         'open_webui.env': {
             'AIOHTTP_CLIENT_SESSION_TOOL_SERVER_SSL': True,
-            'AIOHTTP_CLIENT_TIMEOUT_TERMINAL': 5,
+            'AIOHTTP_CLIENT_TIMEOUT_MACHINE': 5,
         },
         'open_webui.models.config': {'Config': config},
         'open_webui.models.groups': {'Groups': SimpleNamespace(get_groups_by_member_id=AsyncMock(return_value=[]))},
@@ -56,6 +56,9 @@ def runtime(monkeypatch):
         module.__dict__.update(values)
         monkeypatch.setitem(sys.modules, name, module)
     ns = {
+        'LEGACY_KEYS': {'machine_id': 'terminal_id'},
+        'MACHINE_PREFIX': 'machine:',
+        'LEGACY_MACHINE_PREFIX': 'terminal:',
         'asyncio': asyncio,
         'hashlib': hashlib,
         'log': logging.getLogger(__name__),
@@ -63,14 +66,14 @@ def runtime(monkeypatch):
         'posixpath': posixpath,
         'quote': quote,
         'ENABLE_TOOL_SERVERS': True,
-        'AIOHTTP_CLIENT_TIMEOUT_TERMINAL': 5,
+        'AIOHTTP_CLIENT_TIMEOUT_MACHINE': 5,
         'MAX_AGENTS_MD_BYTES': 32768,
         'SKILL_CONTENT_MAX_CHARS': SKILL_CONTENT_MAX_CHARS,
         'skill_overview': skill_overview,
         'terminal_context_config': lambda *args: {},
         'terminal_context_id': lambda *args: None,
         'terminal_context_available': lambda *args: True,
-        'get_terminal_server_url': lambda connection: connection['url'],
+        'get_machine_url': lambda connection: connection['url'],
         'TERMINAL_CONTEXT_HEADER': 'X-Terminal-Context-Id',
     }
 
@@ -83,22 +86,24 @@ def runtime(monkeypatch):
                 return item
         return None
 
-    ns.update(find_terminal_connection=find_connection, terminal_headers=lambda _: {})
+    ns.update(find_machine_connection=find_connection, machine_headers=lambda _: {})
     compile_nodes('utils/skill_files.py', {'skill_content_page'}, ns)
     ns['bounded_skill_manifest'] = lambda entries, key: {key: entries}
     compile_nodes(
-        'utils/terminals.py',
+        'utils/machines/__init__.py',
         {
-            'get_terminal_json',
-            'resolve_terminal_connection',
-            'get_terminal_request_info',
-            '_get_terminal_request_info',
+            'machine_id_of',
+            'is_machine_ref',
+            'get_machine_json',
+            'resolve_machine_connection',
+            'get_machine_request_info',
+            '_get_machine_request_info',
             'can_use_personal_terminal',
-            'get_terminal_skills',
-            'get_terminal_skill',
-            'load_terminal_skill',
-            'get_terminal_agents_md',
-            'terminal_skills_auto_discovery',
+            'get_machine_skills',
+            'get_machine_skill',
+            'load_machine_skill',
+            'get_machine_agents_md',
+            'machine_skills_auto_discovery',
         },
         ns,
     )
@@ -108,13 +113,13 @@ def runtime(monkeypatch):
 @pytest.mark.asyncio
 async def test_template_header_identity_is_server_resolved_and_legacy_context_stays_internal(runtime):
     ns = runtime.ns
-    compile_nodes('utils/terminals.py', {'terminal_headers', 'resolved_terminal_context'}, ns)
+    compile_nodes('utils/machines/__init__.py', {'machine_headers', 'resolved_terminal_context'}, ns)
     connection = {
         'template_id': 'sandbox',
         'terminal_context': {'user_id': 'actor', 'chat_id': 'c', 'model_id': 'm'},
         'context_id': 'model:m',
     }
-    ns['find_terminal_connection'] = AsyncMock(return_value=connection)
+    ns['find_machine_connection'] = AsyncMock(return_value=connection)
     tools = sys.modules['open_webui.utils.tools']
     tools.build_tool_server_headers.return_value = (
         {
@@ -125,7 +130,7 @@ async def test_template_header_identity_is_server_resolved_and_legacy_context_st
         },
         {},
     )
-    found, headers, _ = await ns['resolve_terminal_connection'](
+    found, headers, _ = await ns['resolve_machine_connection'](
         object(), SimpleNamespace(id='actor', role='user'), {'terminal_id': 'template:server:sandbox', 'chat_id': 'c'}
     )
     assert {key.lower(): value for key, value in headers.items()} == {
@@ -143,7 +148,7 @@ async def test_template_header_identity_is_server_resolved_and_legacy_context_st
 @pytest.mark.asyncio
 async def test_personal_reads_are_executed_in_own_browser(runtime):
     call = AsyncMock(return_value={'data': {'content': 'instructions'}})
-    result = await runtime.ns['get_terminal_json'](
+    result = await runtime.ns['get_machine_json'](
         object(),
         SimpleNamespace(id='owner', role='user'),
         {'terminal_id': 'https://personal.test', 'session_id': 'own-socket'},
@@ -154,7 +159,12 @@ async def test_personal_reads_are_executed_in_own_browser(runtime):
     call.assert_awaited_once_with(
         {
             'type': 'request:terminal',
-            'data': {'terminal_id': 'https://personal.test', 'path': '/files/cwd', 'session_id': 'own-socket'},
+            'data': {
+                'machine_id': 'https://personal.test',
+                'terminal_id': 'https://personal.test',
+                'path': '/files/cwd',
+                'session_id': 'own-socket',
+            },
         }
     )
 
@@ -164,7 +174,7 @@ async def test_revoked_personal_terminal_permission_blocks_browser_effects(runti
     runtime.permission.return_value = False
     call = AsyncMock()
     assert (
-        await runtime.ns['get_terminal_json'](
+        await runtime.ns['get_machine_json'](
             object(),
             SimpleNamespace(id='actor', role='user'),
             {'terminal_id': 'https://personal.test', 'session_id': 'own-socket'},
@@ -181,7 +191,7 @@ async def test_denied_admin_connection_never_falls_back_to_browser(runtime):
     runtime.config.get.return_value = [{'id': 'admin-terminal', 'url': 'https://admin.test'}]
     call = AsyncMock()
     assert (
-        await runtime.ns['get_terminal_json'](
+        await runtime.ns['get_machine_json'](
             object(),
             SimpleNamespace(id='owner'),
             {'terminal_id': 'admin-terminal'},
@@ -199,7 +209,7 @@ async def test_denied_admin_connection_never_falls_back_to_browser(runtime):
 async def test_unavailable_tether_and_disabled_direct_do_not_call_the_browser(runtime, terminal_id, direct):
     runtime.config.direct = direct
     call = AsyncMock()
-    result = await runtime.ns['get_terminal_json'](
+    result = await runtime.ns['get_machine_json'](
         object(),
         SimpleNamespace(id='owner'),
         {'terminal_id': terminal_id, 'session_id': 'own-socket'},
@@ -213,7 +223,7 @@ async def test_unavailable_tether_and_disabled_direct_do_not_call_the_browser(ru
 @pytest.mark.asyncio
 async def test_personal_metadata_cannot_authorize_automatic_discovery(runtime):
     assert (
-        await runtime.ns['terminal_skills_auto_discovery'](
+        await runtime.ns['machine_skills_auto_discovery'](
             {
                 'terminal_id': 'https://personal.test',
                 'auto_discover_skills': True,
@@ -223,24 +233,24 @@ async def test_personal_metadata_cannot_authorize_automatic_discovery(runtime):
         is False
     )
     runtime.config.get.return_value = [{'id': 'admin-terminal', 'config': {'auto_discover_skills': True}}]
-    assert await runtime.ns['terminal_skills_auto_discovery']({'terminal_id': 'admin-terminal'}) is True
+    assert await runtime.ns['machine_skills_auto_discovery']({'terminal_id': 'admin-terminal'}) is True
 
 
 @pytest.mark.asyncio
 async def test_listing_and_content_outage_fail_softly(runtime):
-    runtime.ns['get_terminal_json'] = AsyncMock(side_effect=RuntimeError('terminal offline'))
-    assert await runtime.ns['get_terminal_skills'](None, None, {'terminal_id': 't'}) == []
-    assert await runtime.ns['get_terminal_skill'](None, None, {'terminal_id': 't'}, 'skill') is None
-    assert await runtime.ns['get_terminal_agents_md'](None, None, {'terminal_id': 't'}) is None
+    runtime.ns['get_machine_json'] = AsyncMock(side_effect=RuntimeError('terminal offline'))
+    assert await runtime.ns['get_machine_skills'](None, None, {'terminal_id': 't'}) == []
+    assert await runtime.ns['get_machine_skill'](None, None, {'terminal_id': 't'}, 'skill') is None
+    assert await runtime.ns['get_machine_agents_md'](None, None, {'terminal_id': 't'}) is None
 
 
 @pytest.mark.asyncio
 @pytest.mark.parametrize('home', ['/home/user', 'C:\\Users\\User'])
 async def test_agents_read_is_independent_and_uses_host_path_style(runtime, home):
     reader = AsyncMock(side_effect=[{'home': home}, {'content': 'always inspect tests'}])
-    runtime.ns['get_terminal_json'] = reader
+    runtime.ns['get_machine_json'] = reader
     assert (
-        await runtime.ns['get_terminal_agents_md'](None, None, {'terminal_id': 't'})
+        await runtime.ns['get_machine_agents_md'](None, None, {'terminal_id': 't'})
         == '# AGENTS.md\n\nalways inspect tests'
     )
     expected = (
@@ -254,15 +264,15 @@ async def test_agents_read_is_independent_and_uses_host_path_style(runtime, home
 @pytest.mark.asyncio
 async def test_skill_pagination_uses_upstream_read_and_rejects_changed_source(runtime):
     reader = AsyncMock(return_value={'name': 'skill', 'content': 'abcdefgh', 'location': 'C:\\skills\\skill\\SKILL.md'})
-    runtime.ns['get_terminal_json'] = reader
+    runtime.ns['get_machine_json'] = reader
     metadata = {'terminal_id': 't'}
-    page = await runtime.ns['get_terminal_skill'](None, None, metadata, 'a/b', offset=2, max_chars=3)
+    page = await runtime.ns['get_machine_skill'](None, None, metadata, 'a/b', offset=2, max_chars=3)
     assert page['content'] == 'cde' and page['next_offset'] == 5
     assert page['directory'] == 'C:\\skills\\skill'
     assert reader.call_args.args[3] == '/skills/read?name=a%2Fb'
     reader.return_value['content'] = 'changed!'
     with pytest.raises(ValueError, match='Skill changed'):
-        await runtime.ns['get_terminal_skill'](None, None, metadata, 'a/b', offset=5, refresh=False)
+        await runtime.ns['get_machine_skill'](None, None, metadata, 'a/b', offset=5, refresh=False)
 
 
 @pytest.mark.asyncio
@@ -273,7 +283,7 @@ async def test_legacy_request_wrapper_matches_current_header_builder_signature(r
     monkeypatch.setattr(sys.modules['open_webui.utils.tools'], 'build_tool_server_headers', headers)
     runtime.config.get.return_value = [{'id': 'admin-terminal', 'url': 'https://admin.test'}]
     runtime.access.return_value = True
-    info = await runtime.ns['get_terminal_request_info'](
+    info = await runtime.ns['get_machine_request_info'](
         object(), SimpleNamespace(id='owner'), {'terminal_id': 'admin-terminal'}, {}
     )
     assert info == ('https://admin.test', {'Accept': 'application/json', 'X-User-Id': 'owner'}, {})
@@ -281,8 +291,8 @@ async def test_legacy_request_wrapper_matches_current_header_builder_signature(r
 
 @pytest.mark.asyncio
 async def test_terminal_pages_expose_the_source_fingerprint(runtime):
-    runtime.ns['get_terminal_json'] = AsyncMock(return_value={'content': '中😀 instructions'})
-    page = await runtime.ns['get_terminal_skill'](None, None, {'terminal_id': 't'}, 'skill')
+    runtime.ns['get_machine_json'] = AsyncMock(return_value={'content': '中😀 instructions'})
+    page = await runtime.ns['get_machine_skill'](None, None, {'terminal_id': 't'}, 'skill')
     assert page['fingerprint'] == hashlib.sha256('中😀 instructions'.encode('utf-8')).hexdigest()
 
 
@@ -290,8 +300,8 @@ async def test_terminal_pages_expose_the_source_fingerprint(runtime):
 @pytest.mark.parametrize('tools_enabled,limit', [(True, 5000), (False, 100000)])
 async def test_terminal_overview_and_disabled_tool_injection_limits(runtime, tools_enabled, limit):
     content = '中😀' * 60000
-    runtime.ns['get_terminal_json'] = AsyncMock(return_value={'content': content})
-    page = await runtime.ns['get_terminal_skill'](
+    runtime.ns['get_machine_json'] = AsyncMock(return_value={'content': content})
+    page = await runtime.ns['get_machine_skill'](
         None, None, {'terminal_id': 't'}, 'skill', overview=True, tools_enabled=tools_enabled
     )
     assert page['content'] == content[:limit] and page['next_offset'] == limit

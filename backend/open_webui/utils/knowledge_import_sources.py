@@ -191,15 +191,15 @@ async def fetch_url_source(request, url, max_bytes):
 
 async def terminal_access(request, user, metadata):
     from open_webui.models.config import Config
-    from open_webui.routers.terminals import _http_terminal_context
+    from open_webui.routers.machines import _http_terminal_context
 
-    terminal_id = metadata.get('terminal_id')
+    terminal_id = metadata.get('machine_id', metadata.get('terminal_id'))
     if not isinstance(terminal_id, str) or not terminal_id or terminal_id.startswith('tether:'):
         raise ImportSourceError('Terminal import requires a saved administrator terminal connection')
-    connections = await Config.get('terminal_server.connections', []) or []
+    connections = await Config.get('machines.connections', []) or []
     connection_id = terminal_id
     if terminal_id.startswith('template:'):
-        from open_webui.utils.terminals import split_template_id
+        from open_webui.utils.machines import split_template_id
 
         connection_id, _ = split_template_id(terminal_id)
     if not any(connection.get('id') == connection_id for connection in connections):
@@ -216,9 +216,14 @@ async def fetch_terminal_source(request, user, metadata, path, max_bytes, bindin
     if binding is not None and current != binding:
         raise ImportSourceError('Selected terminal connection or context changed; start a new import')
     base_url, headers, cookies, _ = binding if binding is not None else current
-    async with aiohttp.ClientSession(
-        timeout=aiohttp.ClientTimeout(total=AIOHTTP_CLIENT_TIMEOUT_TOOL_SERVER_DATA), trust_env=True
-    ) as session:
+    options = {'timeout': aiohttp.ClientTimeout(total=AIOHTTP_CLIENT_TIMEOUT_TOOL_SERVER_DATA), 'trust_env': True}
+    if base_url.startswith(('ssh://', 'local://')):
+        from open_webui.utils.machines import get_machine_client
+
+        session_client = get_machine_client(base_url, user.id, **options)
+    else:
+        session_client = aiohttp.ClientSession(**options)
+    async with session_client as session:
         async with session.get(
             f'{base_url}/files/view?path={quote(terminal_path(path), safe="")}',
             headers=headers,

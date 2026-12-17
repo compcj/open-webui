@@ -1,3 +1,4 @@
+import { machineIdOf, machineEventName } from '$lib/utils/machines';
 import { readFileSync } from 'node:fs';
 import { parse } from 'svelte/compiler';
 import { ScriptTarget, transpileModule } from 'typescript';
@@ -6,27 +7,29 @@ import { describe, expect, it, vi } from 'vitest';
 const source = readFileSync(new URL('./Chat.svelte', import.meta.url), 'utf8');
 const declaration: any = parse(source)
 	.instance!.content.body.flatMap((node: any) => node.declarations ?? [])
-	.find((node: any) => node.id?.name === 'terminalEventHandler');
+	.find((node: any) => node.id?.name === 'machineEventHandler');
 
-const createChat = (options: { terminalContext?: any; files?: any[]; inline?: boolean } = {}) => {
+const createChat = (options: { machineContext?: any; files?: any[]; inline?: boolean } = {}) => {
 	const showFileNavDir = { set: vi.fn() };
 	const refreshFiles = vi.fn();
 	const displayTerminalFile = vi.fn();
 	const handler = new Function(
 		'deps',
 		transpileModule(
-			`const { showFileNavDir, tabs, terminalContext, history, displayTerminalFile, $settings } = deps;
-			const $selectedTerminalId = 'terminal-a', $chatId = 'chat-a';
+			`const { machineIdOf, machineEventName,showFileNavDir, tabs, machineContext, history, displayTerminalFile, $settings } = deps;
+			const $selectedMachineId = 'terminal-a', $chatId = 'chat-a';
 			const ${source.slice(declaration.start, declaration.end)};
-			return terminalEventHandler;`,
+			return machineEventHandler;`,
 			{ compilerOptions: { target: ScriptTarget.ES2022 } }
 		).outputText
 	)({
+		machineIdOf,
+		machineEventName,
 		showFileNavDir,
 		displayTerminalFile,
 		$settings: { terminalFileDisplay: options.inline ? 'inline' : 'sidebar' },
 		tabs: { refreshFiles },
-		terminalContext: options.terminalContext ?? null,
+		machineContext: options.machineContext ?? null,
 		history: { messages: { user: { files: options.files ?? [] } } }
 	});
 	return {
@@ -49,7 +52,7 @@ describe('terminal command events', () => {
 
 	it('keeps a selected file preview untouched', () => {
 		const chat = createChat({
-			terminalContext: { terminalId: 'terminal-a', file: { path: '/work/note.md' } }
+			machineContext: { machineId: 'terminal-a', file: { path: '/work/note.md' } }
 		});
 		chat.runCommand();
 		expect(chat.showFileNavDir.set).not.toHaveBeenCalled();
@@ -58,7 +61,7 @@ describe('terminal command events', () => {
 
 	it('keeps filesystem attachment commands scoped to their existing flow', () => {
 		const chat = createChat({
-			files: [{ type: 'filesystem', terminal_id: 'terminal-b', path: '/other/note.md' }]
+			files: [{ type: 'filesystem', machine_id: 'terminal-b', path: '/other/note.md' }]
 		});
 		chat.runCommand();
 		expect(chat.showFileNavDir.set).not.toHaveBeenCalled();
@@ -73,7 +76,7 @@ describe('displaying terminal files', () => {
 		chat.display('/work/b.pdf');
 		expect(chat.displayTerminalFile.mock.calls).toEqual(
 			['/work/a.pdf', '/work/b.pdf'].map((path) => [
-				{ chatId: 'chat-a', terminalId: 'terminal-a', path, page: 3, refreshOnly: false }
+				{ chatId: 'chat-a', machineId: 'terminal-a', path, page: 3, refreshOnly: false }
 			])
 		);
 		expect(chat.showFileNavDir.set).not.toHaveBeenCalled();
@@ -88,8 +91,8 @@ describe('displaying terminal files', () => {
 
 	it('refreshes only the matching attached preview without requesting a directory', () => {
 		const chat = createChat({
-			files: [{ type: 'filesystem', terminal_id: 'terminal-a' }],
-			terminalContext: { file: { path: '/work/a.pdf' } }
+			files: [{ type: 'filesystem', machine_id: 'terminal-a' }],
+			machineContext: { file: { path: '/work/a.pdf' } }
 		});
 		chat.display('/work/b.pdf');
 		chat.display('/work/a.pdf');
@@ -97,7 +100,7 @@ describe('displaying terminal files', () => {
 			[
 				{
 					chatId: 'chat-a',
-					terminalId: 'terminal-a',
+					machineId: 'terminal-a',
 					path: '/work/a.pdf',
 					page: 3,
 					refreshOnly: true
@@ -109,7 +112,7 @@ describe('displaying terminal files', () => {
 });
 
 const tabsSource = readFileSync(new URL('./Tabs.svelte', import.meta.url), 'utf8');
-const createTabs = (state: { viewReady?: boolean; supportsTerminalFiles?: boolean } = {}) => {
+const createTabs = (state: { viewReady?: boolean; supportsMachineFiles?: boolean } = {}) => {
 	const declaration: any = parse(tabsSource)
 		.instance!.content.body.flatMap(
 			(node: any) => node.declarations ?? node.declaration?.declarations ?? []
@@ -119,10 +122,10 @@ const createTabs = (state: { viewReady?: boolean; supportsTerminalFiles?: boolea
 	const tabs = {
 		activeId: 'chat',
 		tabs: [
-			{ id: 'browser', kind: 'files', terminalId: 'terminal-a', directory: '/work/project/' },
-			{ id: 'other', kind: 'files', terminalId: 'terminal-b', directory: '/other/' },
-			{ id: 'editor', kind: 'file', terminalId: 'terminal-a', path: '/work/note.md' },
-			{ id: 'unmounted', kind: 'files', terminalId: 'terminal-a' }
+			{ id: 'browser', kind: 'files', machineId: 'terminal-a', directory: '/work/project/' },
+			{ id: 'other', kind: 'files', machineId: 'terminal-b', directory: '/other/' },
+			{ id: 'editor', kind: 'file', machineId: 'terminal-a', path: '/work/note.md' },
+			{ id: 'unmounted', kind: 'files', machineId: 'terminal-a' }
 		]
 	};
 	const fileViews = Object.fromEntries(
@@ -132,13 +135,22 @@ const createTabs = (state: { viewReady?: boolean; supportsTerminalFiles?: boolea
 	const refreshFiles = new Function(
 		'deps',
 		transpileModule(
-			`const {tabs, fileViews, showTabs, viewReady, supportsTerminalFiles} = deps;
-			const $selectedTerminalId = 'terminal-a';
+			`const {tabs, fileViews, showTabs, viewReady, supportsMachineFiles} = deps;
+			const $selectedMachineId = 'terminal-a';
 			const ${tabsSource.slice(declaration.start, declaration.end)};
 			return refreshFiles;`,
 			{ compilerOptions: { target: ScriptTarget.ES2022 } }
 		).outputText
-	)({ tabs, fileViews, showTabs, viewReady: true, supportsTerminalFiles: true, ...state });
+	)({
+		machineIdOf,
+		machineEventName,
+		tabs,
+		fileViews,
+		showTabs,
+		viewReady: true,
+		supportsMachineFiles: true,
+		...state
+	});
 	return { tabs, fileViews, showTabs, refreshFiles };
 };
 
@@ -165,7 +177,7 @@ describe('refreshing existing terminal browsers', () => {
 		}
 	});
 
-	it.each([{ viewReady: false }, { supportsTerminalFiles: false }])(
+	it.each([{ viewReady: false }, { supportsMachineFiles: false }])(
 		'skips a view that is not ready or accessible: %j',
 		(state) => {
 			const view = createTabs(state);

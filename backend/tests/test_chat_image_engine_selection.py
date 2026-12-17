@@ -21,6 +21,9 @@ BACKEND = Path(__file__).parents[1] / 'open_webui'
 
 def extract(path, name, namespace):
     namespace.setdefault('Optional', Optional)
+    namespace.setdefault('machine_id_of', lambda obj: (obj or {}).get('machine_id'))
+    namespace.setdefault('upload_files_to_machine', AsyncMock())
+    namespace.setdefault('Config', SimpleNamespace(get=AsyncMock(return_value=True)))
     if name in ('generate_image', 'edit_image', 'chat_image_generation_handler'):
         from test_web_tool_citations import load_functions
 
@@ -219,7 +222,7 @@ def test_chat_metadata_consumes_engine_id_before_calling_text_provider():
         'request_params': {},
         'model_controls': {},
         'user': SimpleNamespace(id='account-1'),
-        'request': SimpleNamespace(headers={}, state=SimpleNamespace(), client=None),
+        'request': SimpleNamespace(headers={}, state=SimpleNamespace(subagent=False), client=None),
         'chat_id': 'chat-1',
         'user_message': None,
         'automation_id': None,

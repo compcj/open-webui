@@ -176,7 +176,7 @@ async def test_socket_callback_requires_live_claim_and_cleans_marker(monkeypatch
     ns = socket_runtime.ns
     socket_runtime.sessions['socket'] = {'id': 'owner'}
     ns['get_event_call_session_error'] = AsyncMock(return_value=None)
-    ns['get_user_id_from_session_pool'] = lambda sid: 'owner'
+    ns['get_user_id_from_session_pool'] = AsyncMock(return_value='owner')
     socket = ModuleType('open_webui.socket.main')
     socket.sio = ns['sio']
     socket.get_event_call_session_error = ns['get_event_call_session_error']

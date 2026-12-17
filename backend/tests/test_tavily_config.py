@@ -18,6 +18,7 @@ from fastapi.encoders import jsonable_encoder
 from httpx import ASGITransport, AsyncClient
 from pydantic import BaseModel, Field
 from sqlalchemy import JSON, BigInteger, Column, Text, delete, select
+from sqlalchemy.dialects.sqlite import insert as sqlite_insert
 from sqlalchemy.ext.asyncio import async_sessionmaker, create_async_engine
 from sqlalchemy.orm import declarative_base
 
@@ -91,6 +92,7 @@ async def runtime(monkeypatch):
     namespace = {
         '__name__': __name__,
         'Base': base,
+        'sqlite_insert': sqlite_insert,
         'JSON': JSON,
         'BigInteger': BigInteger,
         'Column': Column,

@@ -1,5 +1,24 @@
 # Development commands and repository map
 
+## 0.14 integration checks
+
+Use Node 22 and separate Python 3.11 and 3.12 environments. Set disposable database, Redis namespace, data, static and upload paths before importing the app. Use a fresh database per baseline. Test SQLite and PostgreSQL, both upgrade parents and a retry after interrupted chat conversion. Verify that the sole head is `a140d11e0001` and old API keys still authenticate without plaintext storage. Follow [the cutover procedure](upstream/v0.14.0-decisions.md) and [observed validation](upstream/v0.14.0-validation.md).
+
+```sh
+npm ci
+npm run test:frontend -- --run
+npm run check
+npm run i18n:parse
+npm run build
+uv lock --check
+python -m pytest backend/tests -q
+python -m ruff check --select=F --ignore=F401,F403,F405,F541,F811,F841 backend/open_webui
+node --test scripts/prepare-release.test.js
+git diff --check
+```
+
+Run translation extraction twice and compare catalogs, including placeholder names. Compare type diagnostics by file and message against both parents. Exercise old and current paths with an owner, reply author and an unauthorized account. Test real Redis missed notifications, delayed exits and stale leases. For each image variant verify startup and version metadata in an isolated data volume. Verify the exact `0.14.0-f1` and series `0.14.0` tags before any separately authorized release.
+
 Read [AGENTS.md](../AGENTS.md), plus [frontend](../src/AGENTS.md) or
 [backend](../backend/AGENTS.md) instructions for the files you will change. Commands below run from
 the repository root unless a different directory is stated. They describe source development;
@@ -236,14 +255,14 @@ and a full dependency install are not needed. For behavior changes, select meani
 exercise the changed workflow. Record baseline failures separately; never widen a task into a
 repository-wide cleanup solely to make an unrelated check green.
 
-## v0.13.4 merge and release checks
+## v0.14.0 merge and release checks
 
 Use Node 22 and Python 3.11/3.12. Isolate SQLite data, static files and uploads for each run.
 Use independent PostgreSQL databases and Redis namespaces for service-backed tests.
-Pin the external [Open WebUI tests](https://github.com/open-webui/tests/tree/66c2ededb9ab48dc6eb89556fb16780f784e6591)
+Pin the external [Open WebUI tests](https://github.com/open-webui/tests/tree/c89798110dc68b57ba49174ca6b745b2b54ce2f0)
 and set `OPEN_WEBUI_SOURCE_DIR` to the candidate checkout's absolute `backend` directory. Run
 the suite from its own checkout. Record the exact suite SHA, scope and test outcomes in the
-[release validation record](upstream/v0.13.4-validation.md).
+[release validation record](upstream/v0.14.0-validation.md).
 
 ```sh
 git rev-parse HEAD
@@ -265,10 +284,10 @@ tag validation uses local metadata or builds without pushing. Deployment smoke c
 ## Fork regression map
 
 Read [the upstream merge index](upstream/README.md) and the
-[current decisions](upstream/v0.13.4-decisions.md) before comparing or merging upstream.
+[current decisions](upstream/v0.14.0-decisions.md) before comparing or merging upstream.
 Older documents in `docs/superpowers/` describe historical tasks and do not set the current baseline.
 Official commit IDs and actual ancestry, not local tag names alone, determine an upgrade target.
-The [dated fork audit](upstream/v0.13.4-fork-audit.md) inventories current behavior and all
+The [dated fork audit](upstream/v0.14.0-fork-audit.md) inventories current behavior and all
 fork-only commits. Its historical verification numbers do not establish current runtime health.
 
 | Behavior                              | Implementation boundary                                                                | Regression starting point                                                                                                                                                                    |
@@ -899,7 +918,7 @@ Do not manually edit the lockfile dependency resolutions.
 The migration graph joins fork `f9a4b2d6c805` and official `b8f2c6d91a04` at `a120d13e0001`,
 then converts current skill packages at `a120d13e0002` and adds shared provenance at `a120d13e0003`.
 The v0.12.2 merge adds `a122d15e0001`, joining that branch with upstream `0bd252b206fb`.
-Run `python -m pytest backend/tests/test_v012_migrations.py backend/tests/test_v0122_migrations.py -q`
+Run `python -m pytest backend/tests/test_v012_migrations.py backend/tests/test_v0122_migrations.py backend/tests/test_v0140_migrations.py -q`
 with isolated data/static directories and a new `--basetemp` when the system temporary directory is unavailable.
 The test runs real Alembic upgrades for empty, fork and official SQLite databases, rejects conflicting
 legacy attachments without advancing the head, and checks immutable snapshots and idempotence.
@@ -948,7 +967,7 @@ actual runtime/container checks and omissions in the [version record](upstream/v
 
 ### v0.12.2 integration checks
 
-The new head `a122d15e0001` joins fork `a120d13e0003` and upstream `0bd252b206fb` without data writes.
+The historical merge revision `a122d15e0001` joins fork `a120d13e0003` and upstream `0bd252b206fb` without data writes.
 Upstream `c92da83b017f` adds Apps and channel-member constraints; `0bd252b206fb` fills missing auth rows.
 Validate empty, fork v0.12.0, official v0.12.0 and official v0.12.2 databases, preserving existing
 credentials, raw chats, historical skill snapshots and adopted tool results. Repeat the upgrade and
@@ -1055,7 +1074,7 @@ temporary full budgets/raw reads/manual compaction, stop timeout, expiry while t
 uncertain outcomes, CAS/quota races, stale epoch, account changes and promotion. Check that ordinary
 chat/chat_message and the four V2 SQL tables have no temporary-context rows. Test saved chats and all
 native transports too. A synthetic provider or fake ACL must be identified as such in the report.
-The sole migration head is now `a133d11e0001`; the old `a122d15e0001` revision is unchanged.
+The sole migration head is now `a140d11e0001`; the old `a122d15e0001` revision is unchanged.
 See [current evidence and remaining checks](upstream/v0.13.3-validation.md).
 
 ## v0.13.3 integration verification
@@ -1088,8 +1107,8 @@ git diff --check
 For real migration checks, set `TEST_POSTGRES_URL` to a disposable administrator connection,
 preferably `postgresql+psycopg://…` when psycopg v3 is installed. Each case creates and drops its own
 random database; never point it at a production service. Run the matrix on both supported Python
-versions, including empty, fork and official upgrade paths. Verify one head `a133d11e0001` with parents
-`a122d15e0001` and `9f6c2a8d1b43`; old revisions remain immutable.
+versions, including empty, fork and official upgrade paths. Verify one head `a140d11e0001` with parents
+`a133d11e0001` and `3b7e1c9a5f20`. Keep previous revisions unchanged.
 
 Real preview tests opt in with `TERMINAL_PREVIEW_TEST_REDIS_URL`; temporary-context tests use
 `REDIS_TEST_URL` or `TEMPORARY_CONTEXT_TEST_SERVICES_JSON`. Use an isolated Redis service and unique key

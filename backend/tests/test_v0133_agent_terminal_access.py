@@ -22,7 +22,7 @@ from open_webui.models.chats import Chats
 from open_webui.models.config import Config
 from open_webui.models.groups import Groups
 from open_webui.models.users import UserModel
-from open_webui.utils import terminals
+from open_webui.utils import machines as terminals
 from open_webui.utils.agents import output as agent_output
 from open_webui.utils.agents import transport as agent_transport
 from open_webui.utils.agents.codex import CodexAppServer
@@ -55,14 +55,14 @@ async def agent_access(monkeypatch):
         },
     }
     template = {'id': 'sandbox', 'data': {'scope': 'chat'}}
-    selector = terminals.template_terminal_id(connection['id'], template['id'])
+    selector = terminals.template_machine_id(connection['id'], template['id'])
     grants = {actor.id}
     monkeypatch.setattr(
         AccessGrants,
         'has_access',
         AsyncMock(
             side_effect=lambda user_id, kind, resource, level: (
-                user_id in grants and kind == 'terminal' and resource == selector and level == 'read'
+                user_id in grants and kind == 'machine' and resource == selector and level == 'read'
             )
         ),
     )
@@ -81,7 +81,7 @@ async def agent_access(monkeypatch):
     )
 
     async def config_get(key, default=None):
-        if key == 'terminal_server.connections':
+        if key == 'machines.connections':
             if state.config_error:
                 raise state.config_error
             return [copy.deepcopy(connection)]
@@ -135,6 +135,16 @@ async def agent_access(monkeypatch):
             state.pending.set()
 
     monkeypatch.setattr(Chats, 'edit_message_output', edit_message)
+    monkeypatch.setattr(Chats, 'has_chat_access', AsyncMock(return_value=True))
+    monkeypatch.setattr(
+        Chats,
+        'get_chat_metadata_by_id',
+        AsyncMock(
+            return_value=SimpleNamespace(
+                id='chat', user_id=actor.id, folder_id=None, meta={}, chat={'terminal_id': selector}
+            )
+        ),
+    )
     monkeypatch.setattr(
         Chats,
         'get_accessible_chat_by_id',

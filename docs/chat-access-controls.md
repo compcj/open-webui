@@ -1,9 +1,13 @@
 # Chat access controls
 
+## 0.14 upgrade
+
+Reply authors approve and stop their own runs. Use `/api/v1/chats/{id}/runs` and its `/cancel` endpoint. A machine needs its own grant. Only the original Agent author can resume the bound session. Project memory follows the current actor and stays outside shared summaries. See [the integration decisions](upstream/v0.14.0-decisions.md).
+
 The saved chat owner can send a steering message to their own active ordinary reply. The server binds
 the queued message to that reply, branch and worker, saves all resolved results and waits for confirmed
 worker completion before continuing. Shared writers retain their own approvals and stops. Access to a
-shared chat does not grant use of the selected terminal. See the [v0.13.4 decisions](upstream/v0.13.4-decisions.md).
+shared chat does not grant use of the selected terminal. See the [v0.14.0 decisions](upstream/v0.14.0-decisions.md).
 
 ## Global entry controls
 

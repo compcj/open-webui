@@ -617,9 +617,9 @@ async def notify(user_id, notification_id, title, body, path):
 async def get_terminal_connections(user, include_templates=True):
     """Resolve personal targets alongside existing configured servers."""
     user_id = user['id'] if isinstance(user, dict) else user.id
-    connections = list(await Config.get('terminal_server.connections', []) or [])
+    connections = list(await Config.get('machines.connections', []) or [])
     if include_templates and any(c.get('server_type') == 'orchestrator' for c in connections):
-        from open_webui.utils.terminals import list_template_connections
+        from open_webui.utils.machines import list_template_connections
 
         managed = [c for c in connections if c.get('server_type') == 'orchestrator']
         connections = [c for c in connections if c.get('server_type') != 'orchestrator']
@@ -630,7 +630,7 @@ async def get_terminal_connections(user, include_templates=True):
         return connections
     settings = user.get('settings') if isinstance(user, dict) else getattr(user, 'settings', None)
     ui = settings.get('ui', {}) if isinstance(settings, dict) else getattr(settings, 'ui', {})
-    uploads = (ui or {}).get('tetherTerminalUploads') or {}
+    uploads = (ui or {}).get('tetherMachineUploads', (ui or {}).get('tetherTerminalUploads')) or {}
     for presence in await live_presences(user_id):
         connection_id = presence['connection_id']
         for item in [
@@ -662,6 +662,9 @@ async def get_terminal_connections(user, include_templates=True):
     return connections
 
 
+get_machine_connections = get_terminal_connections
+
+
 class Operation:
     def __init__(self, coroutine):
         self.coroutine, self.value = coroutine, None
@@ -688,6 +691,7 @@ class RelayResponse:
         self.cached = None
         self.buffer = b''
         self.chunks = self._iter_transport()
+        self.error = None
         self.closed = False
 
     async def _iter_transport(self):
@@ -716,6 +720,8 @@ class RelayResponse:
             yield data, False
 
     async def read(self, size=-1):
+        if self.error:
+            raise self.error
         if size >= 0:
             while len(self.buffer) < size:
                 try:
@@ -730,7 +736,8 @@ class RelayResponse:
                 size += len(data)
                 if size > MAX_MESSAGE:
                     await self.close()
-                    raise HTTPException(413, 'Response too large to buffer; use streaming.')
+                    self.error = HTTPException(413, 'Response too large to buffer; use streaming.')
+                    raise self.error
                 parts.append(data)
             self.cached = b''.join(parts)
         return self.cached
@@ -857,7 +864,7 @@ class RelayClient:
         device, path = parsed.hostname, parsed.path or '/'
         headers = dict(kwargs.get('headers') or {})
         if self.service == 'open_terminal':
-            # Only the built-in terminal reads this; never send it to the user's own servers.
+            # Only the built-in Open Terminal reads this; never send it to the user's own servers.
             headers['X-User-Id'] = self.user_id
         query = parsed.query
         if kwargs.get('params'):
@@ -942,15 +949,6 @@ class RelayClient:
 
 
 def get_terminal_client(url, user_id=None, service='open_terminal', **kwargs):
-    if str(url).startswith('tether://'):
-        return RelayClient(user_id, service=service, timeout=kwargs.get('timeout'))
-    # aiohttp's WebSocket handshake follows redirects internally. Abort before
-    # following one so server credentials and the later auth frame stay bound.
-    trace = aiohttp.TraceConfig()
+    from open_webui.utils.machines import get_machine_client
 
-    async def reject_redirect(session, context, params):
-        raise HTTPException(502, 'Terminal redirect refused')
-
-    trace.on_request_redirect.append(reject_redirect)
-    kwargs['trace_configs'] = [*(kwargs.get('trace_configs') or []), trace]
-    return aiohttp.ClientSession(**kwargs)
+    return get_machine_client(url, user_id, service=service, **kwargs)

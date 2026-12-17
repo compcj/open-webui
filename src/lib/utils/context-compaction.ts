@@ -1,6 +1,7 @@
 export type CompactionMode = 'off' | 'legacy' | 'v2';
 
 export interface ContextUsage {
+	breakdown?: { system: number; tools: number; summary: number; conversation: number };
 	tokens: number;
 	estimated_tokens?: number;
 	threshold?: number | null;

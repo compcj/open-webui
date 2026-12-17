@@ -37,6 +37,7 @@ const dependencies: Record<string, any> = {
 		TTSWorker: writable(null)
 	},
 	'$lib/utils': {
+		isInternalMessage: (m: any) => !!m?.meta?.internal,
 		removeAllDetails: (text: string) => text,
 		sanitizeResponseContent: (text: string) => text
 	}

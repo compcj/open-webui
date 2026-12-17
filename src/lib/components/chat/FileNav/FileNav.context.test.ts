@@ -9,7 +9,7 @@ const declaration: any = parse(source)
 	.find((node: any) => node.id?.name === 'bulkDelete');
 const body = transpileModule(
 	`
-	let { selectedTerminal, chatId, currentPath, selectedEntries, deleteEntry, loadDir } = state;
+	let { selectedMachine, chatId, currentPath, selectedEntries, deleteEntry, loadDir } = state;
 	const selectedEntriesWritable = true;
 	const toast = { success: () => {}, error: () => {} };
 	const $i18n = { t: text => text };
@@ -35,7 +35,7 @@ describe('file browser bulk deletion context', () => {
 			.mockResolvedValue(true);
 		const loadDir = vi.fn();
 		const view = new Function('state', body)({
-			selectedTerminal: {
+			selectedMachine: {
 				baseUrl: '/terminal',
 				key: 'token',
 				context: { chatId: 'chat-a', modelId: null }
@@ -69,15 +69,15 @@ const directoryDeclaration: any = parse(source)
 	.find((node: any) => node.id?.name === 'loadDir');
 const directoryBody = transpileModule(
 	`
-	let { selectedTerminal, chatId, listFiles, setCwd } = state;
+	let { selectedMachine, chatId, listFiles, setCwd } = state;
 	let currentPath = '/start/', savedPath = currentPath, directoryController = null;
-	let terminalContextRevision = 0, loadGeneration = 0, effectiveTerminalId = '/terminal';
+	let machineContextRevision = 0, loadGeneration = 0, effectiveMachineId = '/terminal';
 	const disposed = false, onViewChange = null;
 	let savedPathLoaded = false;
-	let openedFile = null, selectedFileLocation = null, dirty = false, terminalContext = null;
+	let openedFile = null, selectedFileLocation = null, dirty = false, machineContext = null;
 	const protectBuffer = async () => true;
 	let loading = false, error = null, selectedFile = null, selectedFileWritable = true, previewPort = null;
-	let entries = [], currentWritable = true, treeCache = new Map();
+	let selectedFileVersion = "", entries = [], currentWritable = true, treeCache = new Map();
 	const clampToFileRoot = path => path;
 	const restoreTreeState = () => {}, resetTreeState = () => {}, clearFilePreview = () => {};
 	const clearSelection = () => {}, pushNavHistory = () => {}, saveTreeState = () => {};
@@ -100,7 +100,7 @@ describe('file browser directory request ownership', () => {
 		);
 		const setCwd = vi.fn();
 		const view = new Function('state', directoryBody)({
-			selectedTerminal: {
+			selectedMachine: {
 				baseUrl: '/terminal',
 				key: 'token',
 				context: { chatId: 'chat-a', modelId: null }
@@ -122,7 +122,7 @@ describe('file browser directory request ownership', () => {
 		const listFiles = vi.fn((..._args: any[]) => new Promise((resolve) => resolvers.push(resolve)));
 		const setCwd = vi.fn();
 		const view = new Function('state', directoryBody)({
-			selectedTerminal: {
+			selectedMachine: {
 				baseUrl: '/terminal',
 				key: 'token',
 				context: { chatId: 'chat-a', modelId: null }
@@ -155,7 +155,7 @@ const contextDeclarationsSource = fileDeclarations
 	.flatMap((node: any) => node.declarations ?? [])
 	.filter(
 		(node: any) =>
-			node.id?.name.startsWith('prevTerminal') ||
+			node.id?.name.startsWith('prevMachine') ||
 			[
 				'prevModelId',
 				'prevInstanceUser',
@@ -170,20 +170,20 @@ const contextDeclarationsSource = fileDeclarations
 const contextBlock: any = fileDeclarations.find(
 	(node: any) =>
 		node.type === 'LabeledStatement' &&
-		source.slice(node.start, node.end).includes('const terminal = getTerminal();')
+		source.slice(node.start, node.end).includes('const machine = getMachine();')
 );
 const fileBody = transpileModule(
 	`
-	let { selectedTerminal, chatId, readFile } = state;
-	let terminal = selectedTerminal; const target = undefined, modelId = null;
-	let effectiveTerminalId = '/terminal', $terminalServers = [], $settings = {}, $config = {};
-	const getTerminal = () => terminal;
+	let { selectedMachine, chatId, readFile } = state;
+	let terminal = selectedMachine; const target = undefined, modelId = null;
+	let effectiveMachineId = '/terminal', $machines = [], $settings = {}, $config = {};
+	const getMachine = () => terminal;
 	const folderDirectory = null, onOpenFile = null, initialFile = null, onViewChange = null;
-	let terminalContextRevision = 0, loadGeneration = 0, commentGeneration = 0;
-	let dirtyChoice = null, dirty = false, saving = false, selectedFileLocation = null, diskChanged = false, terminalContext = null;
-	let openedFile = null, pendingFile = null, viewerRoot = null;
+	let machineContextRevision = 0, loadGeneration = 0, commentGeneration = 0;
+	let dirtyChoice = null, dirty = false, saving = false, selectedFileLocation = null, diskChanged = false, machineContext = null;
+	let selectedFileVersion='',entries=[]; const entryVersion=()=>''; let openedFile = null, pendingFile = null, viewerRoot = null;
 	const protectBuffer = async () => true, supportsComments = () => false;
-	const filesystemFile = (file, terminal_id, session_id) => ({ ...file, terminal_id, session_id });
+	const filesystemFile = (file, machine_id, session_id) => ({ ...file, machine_id, session_id });
 	const publishFile = () => {}, tick = async () => {};
 	let currentPath = '/work/', selectedFile = null, selectedFileWritable = true, fileLoading = false;
 	let fileContent = null, documentTargetPage = null, filePreviewController = null, showRaw = false, fileModelData = null;
@@ -210,7 +210,7 @@ const fileBody = transpileModule(
 		switchChat: id => { chatId = id; updateContext(); fileContent = 'current chat'; },
 		switchContext: next => {
 			terminal = next.terminal ?? terminal;
-			effectiveTerminalId = next.selectedId ?? effectiveTerminalId;
+			effectiveMachineId = next.selectedId ?? effectiveMachineId;
 			chatId = next.chatId ?? chatId;
 			updateContext();
 		},
@@ -219,7 +219,7 @@ const fileBody = transpileModule(
 			pinnedComparison = { name: 'a.txt', path: '/a.txt' };
 			openComparison([pinnedComparison, { name: 'b.txt', path: '/b.txt' }]);
 		},
-		get: () => ({ fileContent, selectedFile, comparison, pinnedComparison, terminalContextRevision })
+		get: () => ({ fileContent, selectedFile, comparison, pinnedComparison, machineContextRevision })
 	};
 `,
 	{ compilerOptions: { target: ScriptTarget.ES2022 } }
@@ -234,7 +234,7 @@ describe('file browser source ownership', () => {
 				})
 		);
 		const view = new Function('state', fileBody)({
-			selectedTerminal: {
+			selectedMachine: {
 				baseUrl: '/terminal',
 				key: 'token',
 				context: { chatId: 'chat-a', modelId: null }
@@ -257,14 +257,14 @@ const expandedDeclaration: any = parse(source)
 	.find((node: any) => node.id?.name === 'fetchExpandedDir');
 const expandedBody = transpileModule(
 	`
-	let { selectedTerminal, chatId, listFiles } = state;
-	let terminalContextRevision = 0, directoryController = new AbortController();
+	let { selectedMachine, chatId, listFiles } = state;
+	let machineContextRevision = 0, directoryController = new AbortController();
 	let loadingDirs = new Set(), treeCache = new Map();
 	const asDirectoryPath = path => path;
 	const normalizeEntries = entries => entries;
 	const saveTreeState = () => {};
 	const ${source.slice(expandedDeclaration.start, expandedDeclaration.end)};
-	return { fetchExpandedDir, switchChat: () => { chatId = 'chat-b'; terminalContextRevision++; directoryController.abort(); },
+	return { fetchExpandedDir, switchChat: () => { chatId = 'chat-b'; machineContextRevision++; directoryController.abort(); },
 		get: () => treeCache };
 `,
 	{ compilerOptions: { target: ScriptTarget.ES2022 } }
@@ -280,7 +280,7 @@ describe('expanded directory request ownership', () => {
 				})
 		);
 		const view = new Function('state', expandedBody)({
-			selectedTerminal: {
+			selectedMachine: {
 				baseUrl: '/terminal',
 				key: 'token',
 				context: { chatId: 'chat-a', modelId: null }
@@ -340,7 +340,7 @@ describe('file browser terminal context invalidation', () => {
 				})
 		);
 		const view = new Function('state', fileBody)({
-			selectedTerminal: originalConnection,
+			selectedMachine: originalConnection,
 			chatId: 'chat-a',
 			readFile
 		});
@@ -348,8 +348,8 @@ describe('file browser terminal context invalidation', () => {
 		await Promise.resolve();
 		const directorySignal = view.startDirectoryRead();
 		view.startComparison();
-		expect(view.get().comparison.terminal).toEqual(originalConnection);
-		const revision = view.get().terminalContextRevision;
+		expect(view.get().comparison.machine).toEqual(originalConnection);
+		const revision = view.get().machineContextRevision;
 		view.switchContext(next);
 		expect(readFile.mock.calls[0]).toEqual([
 			originalConnection,
@@ -363,7 +363,7 @@ describe('file browser terminal context invalidation', () => {
 			pinnedComparison: null,
 			selectedFile: null,
 			fileContent: null,
-			terminalContextRevision: revision + 1
+			machineContextRevision: revision + 1
 		});
 		resolve('<html>old credentials</html>');
 		await pending;
@@ -379,7 +379,7 @@ describe('file browser terminal context invalidation', () => {
 				})
 		);
 		const view = new Function('state', fileBody)({
-			selectedTerminal: originalConnection,
+			selectedMachine: originalConnection,
 			chatId: 'chat-a',
 			readFile
 		});
@@ -388,12 +388,12 @@ describe('file browser terminal context invalidation', () => {
 		const directorySignal = view.startDirectoryRead();
 		view.startComparison();
 		const comparison = view.get().comparison;
-		const revision = view.get().terminalContextRevision;
+		const revision = view.get().machineContextRevision;
 		view.switchContext({ terminal: { ...originalConnection } });
 		expect(readFile.mock.calls[0][2].aborted).toBe(false);
 		expect(directorySignal.aborted).toBe(false);
 		expect(view.get().comparison).toBe(comparison);
-		expect(view.get().terminalContextRevision).toBe(revision);
+		expect(view.get().machineContextRevision).toBe(revision);
 		resolve('<html>current credentials</html>');
 		await pending;
 		expect(view.get().fileContent).toBe('<html>current credentials</html>');

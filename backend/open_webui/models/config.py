@@ -44,7 +44,7 @@ DICT_CONFIG_KEY_ALIASES = {
     'audio.realtime.input_params': ('AUDIO_REALTIME_INPUT_PARAMS',),
     'models.default_metadata': ('DEFAULT_MODEL_METADATA',),
     'models.default_params': ('DEFAULT_MODEL_PARAMS',),
-    'task.model.params': ('TASK_MODEL_PARAMS',),
+    'system_model.params': ('SYSTEM_MODEL_PARAMS', 'TASK_MODEL_PARAMS'),
     'ui.default_interface_settings': ('DEFAULT_INTERFACE_SETTINGS',),
     'user.permissions': ('USER_PERMISSIONS',),
 }
@@ -242,13 +242,18 @@ class Config(Base):
             return
 
         now = int(time.time())
+        insert = sqlite_insert if db.bind.dialect.name == 'sqlite' else postgres_insert
         for key, value in persistent_updates.items():
             existing = await db.get(Config, key)
             if existing:
                 existing.value = value
                 existing.updated_at = now
             else:
-                db.add(Config(key=key, value=value, updated_at=now))
+                await db.execute(
+                    insert(Config)
+                    .values(key=key, value=value, updated_at=now)
+                    .on_conflict_do_update(index_elements=['key'], set_=dict(value=value, updated_at=now))
+                )
         await db.flush()
 
     @staticmethod
@@ -402,21 +407,21 @@ class Config(Base):
             existing_keys = {row[0] for row in result.all()}
 
             now = int(time.time())
-            new_count = 0
+            new_rows = []
             for key, value in defaults.items():
                 # Skip keys the DB is not authoritative for (e.g. oauth.* while
                 # ENABLE_OAUTH_PERSISTENT_CONFIG is off), matching the read paths.
                 if not Config.persistent_enabled_for(key):
                     continue
                 if key not in existing_keys:
-                    value = _json_value(value)
-                    db.add(Config(key=key, value=value, updated_at=now))
-                    existing_keys.add(key)
-                    new_count += 1
+                    new_rows.append(dict(key=key, value=_json_value(value), updated_at=now))
 
-            if new_count:
+            if new_rows:
+                insert = sqlite_insert if db.bind.dialect.name == 'sqlite' else postgres_insert
+                # Another instance starting at the same time may have seeded the same keys
+                await db.execute(insert(Config).on_conflict_do_nothing(index_elements=['key']), new_rows)
                 await db.commit()
-                log.info('Seeded %d new config defaults', new_count)
+                log.info('Seeded %d new config defaults', len(new_rows))
 
     @staticmethod
     async def rename_prefix(old_prefix: str, new_prefix: str) -> None:
@@ -431,13 +436,18 @@ class Config(Base):
                 return
 
             now = int(time.time())
+            insert = sqlite_insert if db.bind.dialect.name == 'sqlite' else postgres_insert
             moved_count = 0
             deleted_count = 0
             for row in rows:
                 new_key = f'{new_prefix}.{row.key.removeprefix(f"{old_prefix}.")}'
                 existing = await db.get(Config, new_key)
                 if existing is None:
-                    db.add(Config(key=new_key, value=row.value, updated_at=now))
+                    await db.execute(
+                        insert(Config)
+                        .values(key=new_key, value=row.value, updated_at=now)
+                        .on_conflict_do_nothing(index_elements=['key'])
+                    )
                     moved_count += 1
                 else:
                     deleted_count += 1
@@ -463,6 +473,7 @@ class Config(Base):
             orphan_keys: list[str] = []
             default_model_keys: list[str] = []
             now = int(time.time())
+            insert = sqlite_insert if db.bind.dialect.name == 'sqlite' else postgres_insert
 
             for config_key, aliases in DICT_CONFIG_KEY_ALIASES.items():
                 prefixes = (config_key, *aliases)
@@ -512,7 +523,11 @@ class Config(Base):
                     existing.value = repaired
                     existing.updated_at = now
                 else:
-                    db.add(Config(key=config_key, value=repaired, updated_at=now))
+                    await db.execute(
+                        insert(Config)
+                        .values(key=config_key, value=repaired, updated_at=now)
+                        .on_conflict_do_nothing(index_elements=['key'])
+                    )
                 repaired_keys.append(config_key)
 
             if orphan_keys:

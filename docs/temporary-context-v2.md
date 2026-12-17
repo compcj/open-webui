@@ -1,5 +1,9 @@
 # 临时聊天 V2：接口、状态与存储合同
 
+## 0.14 upgrade
+
+The Runs API preserves the temporary scope, actor and worker identity. No saved message or SQL program ledger is created for a temporary turn. Wait for confirmed worker exit and complete raw publication before promotion. See [the integration decisions](upstream/v0.14.0-decisions.md).
+
 临时 V2 首次实现与 v0.12.4 验收是历史记录，见 [v0.12.4 D08](upstream/v0.12.4-decisions.md)。本文件描述当前合同；v0.13.3 的实际运行结果和覆盖边界见[本版验证报告](upstream/v0.13.3-validation.md)，不能沿用旧版通过数字。
 
 ## 页面和身份

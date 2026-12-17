@@ -47,9 +47,8 @@ async def test_socket_persists_lifecycle_but_not_usage(kind, persist):
 
 
 @pytest.mark.asyncio
-@pytest.mark.parametrize('embedded,normalized', [(True, True), (True, False), (False, True)])
 @pytest.mark.parametrize('tool_operation', [False, True])
-async def test_status_survives_reload_in_both_history_stores(tmp_path, embedded, normalized, tool_operation):
+async def test_status_survives_reload_from_message_rows(tmp_path, tool_operation):
     base = declarative_base()
 
     class Chat(base):
@@ -64,6 +63,7 @@ async def test_status_survives_reload_in_both_history_stores(tmp_path, embedded,
     class ChatMessage(base):
         __tablename__ = 'chat_message'
         id = Column(Text, primary_key=True)
+        chat_id = Column(Text)
         status_history = Column(JSON)
         user_id = Column(Text)
         content = Column(Text)
@@ -131,26 +131,19 @@ async def test_status_survives_reload_in_both_history_stores(tmp_path, embedded,
         async with engine.begin() as connection:
             await connection.run_sync(base.metadata.create_all)
         async with sessions() as session:
-            messages = {'a': {'content': 'original', 'statusHistory': [previous]}} if embedded else {}
-            session.add(Chat(id='chat', user_id='owner', chat={'history': {'messages': messages, 'currentId': 'a'}}))
-            if normalized:
-                session.add(ChatMessage(id='chat-a', content='original', status_history=[previous]))
+            session.add(Chat(id='chat', user_id='owner', chat={}, current_message_id='a'))
+            session.add(ChatMessage(id='chat-a', chat_id='chat', content='original', status_history=[previous]))
             await session.commit()
         for status in (start, done, done, start) if tool_operation else (start, done):
             result = await table.add_message_status_to_chat_by_id_and_message_id('chat', 'a', status)
             assert result is not None
         async with sessions() as session:
             chat = await session.get(Chat, 'chat')
-            if embedded:
-                message = chat.chat['history']['messages']['a']
-                assert message['statusHistory'] == expected
-                assert message['content'] == 'original'
+            assert 'history' not in chat.chat
             message = await session.get(ChatMessage, 'chat-a')
             assert message is not None
             assert message.status_history == expected
             assert message.content == 'original'
-            if not normalized:
-                assert message.user_id == 'owner'
     finally:
         await engine.dispose()
 

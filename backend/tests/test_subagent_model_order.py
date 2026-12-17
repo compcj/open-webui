@@ -13,6 +13,7 @@ def runtime():
     namespace = {
         'BYPASS_ADMIN_ACCESS_CONTROL': False,
         'BYPASS_MODEL_ACCESS_CONTROL': False,
+        'Config': SimpleNamespace(get=AsyncMock(return_value=[])),
         'Groups': SimpleNamespace(get_groups_by_member_id=AsyncMock(return_value=[])),
         'AccessGrants': SimpleNamespace(get_accessible_resource_ids=AsyncMock(return_value=['a', 'b'])),
         'has_access': AsyncMock(return_value=False),
@@ -26,6 +27,7 @@ def runtime():
                 'id': model_id,
                 'name': model_id.upper(),
                 'info': {
+                    'id': model_id,
                     'user_id': 'synthetic-user' if model_id == 'owned' else 'another-user',
                     'meta': {'description': f'{model_id} description'},
                 },
@@ -82,3 +84,11 @@ async def test_subagents_without_configured_models_have_no_candidates(runtime):
     assert await runtime.select(['a', 'b'], []) == []
     runtime.AccessGrants.get_accessible_resource_ids.assert_not_awaited()
     runtime.Groups.get_groups_by_member_id.assert_not_awaited()
+
+
+@pytest.mark.asyncio
+async def test_global_subagent_defaults_still_apply_model_access(runtime):
+    runtime.Config.get.return_value = ['b', 'blocked', 'a']
+    result = await runtime.select(['blocked', 'a', 'b'], [])
+    runtime.Config.get.assert_awaited_once_with('subagents.model_ids')
+    assert [item['id'] for item in result] == ['b', 'a']

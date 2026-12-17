@@ -1,5 +1,17 @@
 # Backend instructions
 
+## v0.14.0 persistence, execution and authorization
+
+Manual approval covers the complete program. Preserve Auto review for each child. Do not force full-access mode on dispatch. Replay only a matching recorded result.
+
+Read [D01–D14](../docs/upstream/v0.14.0-decisions.md). The single head `a140d11e0001` joins `a133d11e0001` and `3b7e1c9a5f20`. Preserve the guarded conversion of `5e7a2c9d4b13`. Stop on ambiguous data before destructive conversion. Never stamp past a failed reconciliation. Use `Chats.get_messages_map_by_chat_id` for saved history, metadata queries for access, and server-only state for authorship, Agent and program ledgers. Reject forged client provenance.
+
+The public Runs API and internal task helpers use one worker registry and cancellation ledger. Preserve incremental stream sequence, response ownership, raw publication and worker exit before releasing the queue. Bind Agent steering to the original actor and current turn. Attachments wait. Unknown delivery stays unresolved. Router selections must survive continuations, approvals and retries.
+
+A new saved chat uses `meta.citation_scope=branch`. Restore IDs from ancestors only. Project paragraph markers without mutating source text. Unmarked chats restart numbering each reply. V2 retains its final-send token guard. Off and legacy clip only the provider copy to `TOOL_OUTPUT_MAX_CHARS` (100000, zero disables). Never spill full results to machines. Expose one image tool and check the actual operation and connection before media access.
+
+Machines, MCP and automations require live grants at dispatch. External MCP, automation webhooks, code actions and machine-local installation start disabled. Program approval covers code and tool catalog. Check each child and block replay of uncertain work. Respect the machine user's endpoint allowlist on the CLI tunnel. Enforce owner-only automation action edits, owner execution and failure on unattended interactive approval.
+
 Applies to `backend/` and its descendants, together with the [root guide](../AGENTS.md).
 
 ## Work with the existing structure
@@ -293,9 +305,10 @@ See [opening files in chat](../docs/TERMINAL_FILES.md#opening-files-in-chat).
 - Persist optional `citation_context` (rendered text) and `citation_sources` (structured sources) on
   `function_call_output`. Render once and replay that text verbatim. Keep `output`, images, reasoning
   data and display files intact; do not regenerate older mappings from a cumulative source list.
-- Normal and approved execution share citation attachment. Restore IDs from the current reply's
+- Normal and approved execution share citation attachment. Restore branch IDs first for marked chats, then use the current reply's
   saved `sources`, falling back to initial sources and persisted tool citation metadata; use the
-  same first-seen source identity as the frontend. Earlier replies have their own numbering.
+  same first-seen source identity as the frontend. Only chats without server-assigned
+  `meta.citation_scope=branch` restart numbering with each reply. Never import IDs from siblings.
   Approval refreshes only the current reply's output projections, keeping reasoning with its calls
   and preserving prepared sidecars even when they share a V2 message ID. Capture their positions
   outside the messages and remove temporary markers before dispatch, including pipes. Never repeat
@@ -566,7 +579,7 @@ active/uncertain/unpublished work or erase raw data, admissions, checkpoints, se
 accounting. History sync must not replace the retirement ledger; quota/CAS failures roll back the
 entire retirement-and-registration transition.
 
-## v0.13.4 server boundaries
+## Retained v0.13.4 server boundaries
 
 - Resolve personal Tether models per authenticated user and live session. Preserve the original provider model
   ID at dispatch and stable device/connection-qualified IDs at selection and replay.
@@ -579,11 +592,11 @@ entire retirement-and-registration transition.
   Keep queue proofs out of API projections. Native Agent fork/resume additionally verifies the durable signed
   checkpoint and original actor. Fetch only attachments on the current outgoing user turn.
 - Keep the original D04a projection, provider signatures, final-send budgets and replay protections across
-  the four native transports. The Alembic head is `a133d11e0001`.
+  the four native transports. The Alembic head is `a140d11e0001`.
 
 ## v0.13.3 data and API contracts
 
-- Alembic head `a133d11e0001` is an empty merge of fork head `a122d15e0001` and official head
+- Historical Alembic revision `a133d11e0001` is an empty merge of fork head `a122d15e0001` and official head
   `9f6c2a8d1b43`. Keep the six official revision IDs and preserve earlier migration semantics.
   Verify fresh and seeded upgrades on SQLite and PostgreSQL. Drain workers before upgrading and use
   a coordinated backup of the database, uploads, config and image for rollback.

@@ -10,6 +10,8 @@ from open_webui.models.config import Config
 from open_webui.models.groups import Group
 from open_webui.models.users import User
 
+from open_webui.utils.machines import automation_machine_of
+from sqlalchemy import or_
 from .discovery import resolve_catalog_model
 
 
@@ -63,7 +65,10 @@ async def migrate_model_references(user, terminal_id, catalog, *, cwd=None):
                 select(Automation)
                 .where(
                     Automation.user_id == user.id,
-                    Automation.data['terminal']['server_id'].as_string() == terminal_id,
+                    or_(
+                        Automation.data['machine']['server_id'].as_string() == terminal_id,
+                        Automation.data['terminal']['server_id'].as_string() == terminal_id,
+                    ),
                 )
                 .order_by(Automation.id)
                 .with_for_update()
@@ -71,7 +76,10 @@ async def migrate_model_references(user, terminal_id, catalog, *, cwd=None):
         ).all()
         for automation in automations:
             data = automation.data
-            if (data.get('terminal') or {}).get('cwd') != cwd:
+            if (
+                automation_machine_of(data).get('server_id') != terminal_id
+                or automation_machine_of(data).get('cwd') != cwd
+            ):
                 continue
             ref = data.get('model_id')
             if not isinstance(ref, str) or not ref.startswith(prefix):
@@ -121,7 +129,7 @@ async def migrate_automation_reference(user_id, automation_id, terminal_id, cwd,
         row = await db.get(Automation, automation_id, with_for_update=True)
         if not row or row.user_id != user_id or row.data.get('model_id') != old_id:
             return
-        terminal = row.data.get('terminal') or {}
+        terminal = automation_machine_of(row.data)
         if terminal.get('server_id') != terminal_id or terminal.get('cwd') and terminal['cwd'] != cwd:
             return
         meta = dict(row.meta or {})

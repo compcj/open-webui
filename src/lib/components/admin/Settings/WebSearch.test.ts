@@ -18,6 +18,8 @@ const setup = (web: Record<string, unknown>) => {
 	const getRAGConfig = vi.fn(async () => ({ web: { ...web } }));
 	const updateRAGConfig = vi.fn(async (_token, payload) => structuredClone(payload));
 	const dependencies = {
+		getChangedKeys: () => [],
+		saveHandler: () => {},
 		getRAGConfig,
 		updateRAGConfig,
 		getContext: () => ({}),
@@ -27,7 +29,7 @@ const setup = (web: Record<string, unknown>) => {
 	};
 	const body = `
 		const { ${Object.keys(dependencies).join(', ')} } = dependencies;
-		let settingLabels;
+		let settingLabels,dirty;
 		${script}
 		return { submit: submitHandler, getConfig: () => webConfig };
 	`;

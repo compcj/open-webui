@@ -8,7 +8,7 @@ from uuid import uuid4
 
 from open_webui.models.chats import Chats
 from open_webui.socket.main import get_event_emitter
-from open_webui.tasks import clear_response_stream, save_response_stream
+from open_webui.runs import clear_response_stream, save_response_stream
 from open_webui.utils.auth import create_token
 from open_webui.utils.misc import sanitize_data_for_db
 from open_webui.utils.redis import get_redis_client
@@ -35,6 +35,8 @@ class Output:
         self.last_save = 0
         self.redis: Redis | None = get_redis_client(async_mode=True)
         self.lock = asyncio.Lock()
+        # Set by agents that take messages while they work.
+        self.steer = None
 
     async def flush(self, done=False, force=False, persist=False, error=None):
         if not force and not done and time.monotonic() - self.last_flush < 0.05:
@@ -42,7 +44,7 @@ class Output:
         if persist or done:
             # Approval cards must exist in the DB before users can answer them.
             await self.save(done=done)
-            await clear_response_stream(self.redis, self.metadata.get('task_id'))
+            await clear_response_stream(self.redis, self.metadata.get('run_id'))
         if self.emitter is None:
             self.emitter = await get_event_emitter(self.metadata, update_db=False)
         await self.emitter(
@@ -61,7 +63,7 @@ class Output:
         if not (persist or done) and time.monotonic() - self.last_save >= 1:
             await save_response_stream(
                 self.redis,
-                self.metadata.get('task_id'),
+                self.metadata.get('run_id'),
                 self.metadata['chat_id'],
                 self.metadata['message_id'],
                 sanitize_data_for_db(self.items),
@@ -99,6 +101,10 @@ class Output:
                     meta['response_ended_at'] = time.time()
                 message['meta'] = meta
             self.last_save = time.monotonic()
+
+    def can_steer(self):
+        """Only a provider with live steering enabled may consume a queued text message."""
+        return self.steer is not None and not any(item.get('status') == 'pending' for item in self.items)
 
     async def text(self, text, reasoning=False):
         kind = 'reasoning' if reasoning else 'message'
@@ -147,7 +153,7 @@ class Output:
             )
         await self.flush(force=True)
 
-    async def approve(self, name, arguments, provider_data, timeout=None):
+    async def approve(self, name, arguments, provider_data, timeout=None, *, require_review=False):
         call_id = f'approval_{uuid4().hex}'
         item = {
             'type': 'function_call',
@@ -161,7 +167,8 @@ class Output:
         resolution = None
         # Questions need an answer even when tool execution has Full access.
         if (
-            name != 'ask_user'
+            not require_review
+            and name != 'ask_user'
             and not self.native_auto
             and not await requires_tool_approval(
                 self.form_data,

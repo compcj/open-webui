@@ -161,9 +161,9 @@ def middleware_namespace(context):
         Chats=ForbiddenSQL(),
         is_saved_chat_id=lambda value: bool(value) and not value.startswith('temporary:'),
         get_updated_tool_function=AsyncMock(side_effect=lambda **kw: kw['function']),
-        build_terminal_file_tool_result=lambda *args: None,
+        build_machine_file_tool_result=lambda *args: None,
         process_tool_result=AsyncMock(side_effect=lambda req, name, raw, *args: (raw, [], [])),
-        terminal_event_handler=AsyncMock(),
+        machine_event_handler=AsyncMock(),
         attach_tool_citations=AsyncMock(),
         store_tool_result_image=AsyncMock(return_value='/stored/image'),
     )
@@ -517,10 +517,14 @@ async def test_actual_fallback_handler_commits_before_source_publication(context
     ns.update(
         Config=SimpleNamespace(
             get_many=AsyncMock(
-                return_value={'task.model.default': None, 'task.model.external': None, 'task.tools.prompt_template': ''}
+                return_value={
+                    'system_model.default': None,
+                    'system_model.external': None,
+                    'system_model.tools.prompt_template': '',
+                }
             )
         ),
-        get_task_model_id=lambda *args: 'model',
+        get_system_model_id=lambda *args: 'model',
         DEFAULT_TOOLS_FUNCTION_CALLING_PROMPT_TEMPLATE='tools',
         tools_function_calling_generation_template=lambda *args: 'tools',
         get_last_user_message=lambda messages: messages[-1]['content'],

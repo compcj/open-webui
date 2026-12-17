@@ -1,6 +1,6 @@
 <h2>Open WebUI</h2>
 
-<p>Open WebUI is <a href="https://docs.openwebui.com/"><strong>a home for AI</strong></a>: an extensible, easy-to-use, self-hosted platform built to run entirely offline. Connect local models through Ollama or use OpenAI-compatible APIs for local and cloud models.</p>
+<p>Open WebUI is <a href="https://docs.openwebui.com/"><strong>a home for AI</strong></a>: an extensible, easy-to-use, self-hosted platform built to run entirely offline. Connect local models through Ollama, use OpenAI-compatible APIs for local and cloud models, or add agents through <a href="https://docs.openwebui.com/features/open-terminal/agents">Agent Client Protocol (ACP)</a>.</p>
 
 [English](README.md) |
 [简体中文](README.zh.md) |
@@ -41,22 +41,30 @@
 
 ## 与上游的差异 / Differences from upstream
 
-本分支版本 **0.13.4+f1** 合入官方 **v0.13.4**。可安装的分支版本与官方版本各有更新入口，同一上游版本的 `f` 修订按数字比较。应用与 OCI 版本为 `0.13.4+f1`，Git 发布标签为 `v0.13.4+f1`。[官方固定提交](https://github.com/open-webui/open-webui/commit/0666e59d26a4d056e0bacee41742486badd71cf8) · [本版决策](docs/upstream/v0.13.4-decisions.md) · [验收记录](docs/upstream/v0.13.4-validation.md) · [完整差异审计](docs/upstream/v0.13.4-fork-audit.md)
+**0.14.0+f1** 基于[官方 v0.14.0 固定提交](https://github.com/open-webui/open-webui/commit/f8e9e6cef585b4bb83029d717ac4bef47ddb2a28)，包含 v0.13.5。可查看[14 项决策](docs/upstream/v0.14.0-decisions.md)、[文件清单](docs/upstream/v0.14.0-fork-files.md)和[验收记录](docs/upstream/v0.14.0-validation.md)。更新面板区分分支与官方版本。发布后可用 `ghcr.io/compcj/open-webui:0.14.0-f1` 固定修订，或用 `0.14.0` 跟随系列。
 
-**Fork 0.13.4+f1** integrates official Open WebUI v0.13.4. The update screen links the installable fork release and the official release independently. Within an upstream series it compares fork revision numbers numerically. [Development guide](docs/DEVELOPMENT.md) · [Collaboration guide](docs/agents/README.md)
+**Fork 0.14.0+f1** includes upstream 0.13.5 and 0.14.0. The update screen tracks fork and official releases independently. After publication, Git tags use `v0.14.0+f1` and container tags use `0.14.0-f1` or the series tag `0.14.0`. The installation examples below for the official distribution install upstream.
 
-### v0.13.4 升级要点 / Upgrade behavior
+### v0.14.0 升级要点 / Upgrade behavior
 
-| 范围 / Area                                     | 本版使用方式 / What changes                                                                                                                                                                                                                                                                                                                                                                     |
-| ----------------------------------------------- | ----------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
-| 图像和视频 / Images and video                   | 按连接授权并为每个能力选择模型。旧命名图像配置保留 ID，生成与编辑可用不同连接或继承默认编辑器，也可关闭编辑。每组保留两项工具说明。 / The upstream catalog exposes authorized image and video models. Named image pairs keep their IDs, separate generation/edit targets and tool descriptions, including inherited or disabled editing.                                                        |
-| 终端管理 / Managed terminals                    | 手动将托管连接重新绑定到 0.4+ orchestrator，启动/停止需要 0.4.1+。显式 write grant 可委派模板及他人实例管理。 / Rebind managed connections manually to Terminals 0.4+. Starting and stopping instances requires 0.4.1+. Explicit write grants can delegate template and cross-user instance management.                                                                                         |
-| 聊天附件 / Attachments                          | 普通和 Tether 终端默认将附件上传到 WebUI。选择对应连接的 filesystem 模式后才复制当前附件。原生 Agent 只接收本条消息明确附加的文件。 / Terminal file copying is opt-in per connection, including Tether. Native Agent transfers use only files explicitly attached to the outgoing message.                                                                                                      |
-| 共享与 Agent / Shared chats and Agents          | 共享回复权与终端使用权分别核验。聊天所有者可向自己正在运行的单模型普通回复追加指示。原聊天、原作者及有效检查点允许 Agent 重新生成或分支。 / Participants need their own terminal grants. The chat owner can steer their own active single-model reply. Only the original reply author can resume a native Agent checkpoint in the same saved chat. Copies and side chats carry visible history. |
-| 连接和模型身份 / Connections and model identity | 个人直连模型、个人工具/终端、Tether 和 Direct API Chat 保持独立开关。重名的 Tether 模型各有来源标识，旧 Agent 默认值、固定项及自动化仅在唯一授权匹配时迁移。 / Personal connections have independent controls. Colliding Tether models receive source-qualified IDs. A legacy Agent reference migrates only when it identifies one available authorized installation.                           |
-| 审批与升级 / Approvals and upgrades             | 原生 Agent Auto 默认交由 WebUI，支持的 Agent 可选择提供方的 Auto 并将升级审批交给回复作者。切换同一 Agent 的基础模型须满足会话绑定及权限。 / Native Agent Auto defaults to WebUI. Supported providers can handle routine actions and escalate to the reply author. A base-model change within one installed Agent requires support, access and a matching session binding.                      |
+**升级前先停写、排空并演练还原。** 数据库、配置、上传、凭据与旧镜像应来自同一时点。只允许一个迁移执行者，所有 worker 一起切换。历史消息迁入 `chat_message`，API Key 不再保存可读明文。旧密钥可继续验证，新密钥只展示一次。回退需要整套备份。
 
-Open WebUI v0.13.4 also adds generation of videos and interactive visualizations. Templates, model-level media defaults, and access grants are covered by the [upstream release notes](CHANGELOG.md). 本版全部 17 项选择及升级顺序见[设计记录](docs/upstream/v0.13.4-decisions.md)。
+**Drain workers and rehearse recovery first.** A single migrator moves messages to `chat_message` and hashes API keys. Existing keys still authenticate. Copy a new key at creation. Start all workers on the same schema. Rollback requires a matching database, configuration, files, credentials and image.
+
+| 类别 / Area               | 用户可见变化                                                                                                                                                      | User impact                                                                                                                                                                                                                                                               |
+| ------------------------- | ----------------------------------------------------------------------------------------------------------------------------------------------------------------- | ------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| 上游功能 / Upstream       | 新增 Machines、项目工作区、Teams、项目任务、文件夹记忆、日历与活动页、Router Models、System Model、Runs 和 Status。Teams 和项目任务默认关闭。                     | Upstream adds Machines and project workspaces, Teams, Tasks, folder memory, calendar and activity views, Router Models, System Model, Runs and Status. Teams and Tasks default off.                                                                                       |
+| 接口兼容 / Compatibility  | 0.14.x 保留不冲突的旧路径和配置读取。项目任务使用 Tasks，后台生成使用 System Model，运行中的回复使用 Runs。四种模型协议均手工选择，修改网址不会切换协议。         | The 0.14.x series reads old settings and supports unambiguous legacy routes. Tasks handles project work, System Model handles background generation and Runs tracks replies. Editing a URL preserves the selected protocol.                                               |
+| 已收敛 / Convergence      | 生成与编辑统一使用 `generate_image`，用 `image_urls` 指定编辑源图。保留独立配对与编辑禁用。新聊天的引用沿所选分支延续，旧聊天逐回复编号，均支持段落和 PDF 定位。  | Pass `image_urls` to `generate_image` for edits. Separate connection pairs and edit restrictions remain. New chats carry citations along the selected branch. Older chats restart numbering each reply. Both support paragraph and PDF links.                             |
+| 工具原文 / Tool results   | V2 按最终请求预算选择工具结果版本。其他模式默认只向模型传前 100000 个字符，设为 0 关闭限制。WebUI 保留原文，不自动写入机器。                                      | V2 selects tool results against the final token budget. Other modes cap the model copy at 100000 characters by default. Zero disables the cap. WebUI retains originals and never writes them to a machine automatically.                                                  |
+| 回复可靠性 / Reliability  | 回复按作者和分支隔离。停止意图可跨通知丢失保留，执行者确认退出后才继续队列。流中断时保存已有结果，未完成的调用不会执行。                                          | Replies are isolated by author and branch. Stop intent survives missed notifications. Queues wait for worker confirmation. Interrupted streams retain results and skip incomplete calls.                                                                                  |
+| 机器与权限 / Access       | 附件默认保留在 WebUI。共享聊天不授予机器权限。Agent 仅原作者可续。有明确回执才确认实时指示，附件排至下一轮，投递不明时不自动重发。                                | Attachments stay in WebUI by default. Sharing a chat grants no machine access. Only the original author can resume an Agent session. Live steering needs a matching receipt. Attachments wait for the next turn. An uncertain delivery is never retried automatically.    |
+| 管理配置 / Administration | 外部 MCP、程序调用、Webhook、自动化代码动作和本机安装默认关闭。管理员可用 SSH 安装机器。本机安装要求单实例。主目录与项目指令合计最多 32 KiB，技能发现需另行授权。 | External MCP, programmatic calls, webhooks, code actions and local installation default off. Administrators can install via SSH. Local installation requires a single instance. Home and project instructions share 32 KiB. Skill discovery requires separate permission. |
+
+**管理员须知 / Administrator notice**
+
+- **D10** 批准程序意味着批准整段 Python 对本轮已授权工具的调用，内部动作不再逐个弹窗。逐项检查真实目标、参数与权限。Approving a program covers the entire block. Review the code and its available tools together. Auto still evaluates each tool and blocks calls requiring separate approval. 自动审核模式会继续检查子调用风险，拦截需要另行批准的操作。
+- **D13** `owui` 隧道以机器用户身份访问 WebUI，沿用现有 API Key 路径限制。The machine user can reach permitted API operations. Review endpoint restrictions and machine grants together before connecting a shared machine.
 
 ### 保留的 v0.13.3 升级要点 / Retained v0.13.3 defaults
 
@@ -72,7 +80,7 @@ Tabs, split views, Controls and the plus menu, side chats, comments, notificatio
 | 布局 / Layout               | 采用上游布局；Show Input Selections 默认关闭。每个 Chat 有独立任务、模型和临时 scope；布局不保存临时正文或票据。 / Upstream layout with input selections off; each Chat owns its state and transient data stays out of saved layouts.                    |
 | 隐藏上下文 / Hidden context | 私人指令、技能运行时和终端自动上下文仅用于当前请求及其冻结续接，计入预算，不进入共享摘要或持久聊天输出。真实工具结果照常保存。 / Automatic private/runtime context is request-local and budgeted; explicit tool results retain their normal persistence. |
 
-V2、知识写入、自动技能发现、Auto 工具审批等既有默认关闭能力不会因升级开启。升级需要排空 worker、备份数据库/上传/配置，再协调切换；回滚恢复整套升级前备份，见[升级记录](docs/upstream/v0.13.4-decisions.md)。
+V2、知识写入、自动技能发现、Auto 工具审批等既有默认关闭能力不会因升级开启。升级需要排空 worker、备份数据库/上传/配置，再协调切换；回滚恢复整套升级前备份，见[升级记录](docs/upstream/v0.14.0-decisions.md)。
 
 The upgrade does not opt users into V2, knowledge writes, automatic skill discovery or Auto tool approval. Drain workers and back up the database, uploads and configuration before coordinated upgrade. Restore the complete pre-upgrade backup when rolling back.
 
@@ -100,8 +108,8 @@ If creation cannot be confirmed, the tool prompts the model to check `browser_ta
 
 ### 新增功能与扩展 / Fork additions and extensions
 
-以下是相对官方 v0.13.4 仍存在的分支增量；“扩展”表示上游已有基础能力，本分支增加配置、运行方式或兼容层。
-完整源码、测试和提交索引见[差异审计](docs/upstream/v0.13.4-fork-audit.md)。
+以下是相对官方 v0.14.0 仍存在的分支增量；“扩展”表示上游已有基础能力，本分支增加配置、运行方式或兼容层。
+完整源码、测试和提交索引见[差异审计](docs/upstream/v0.14.0-fork-audit.md)。
 The inventory covers current additions and extensions to upstream features, with source/test evidence in the audit.
 
 | 功能 / Feature                                 | 本分支新增或扩展的行为 / Added behavior                                                                                                                                                                  |
@@ -117,7 +125,7 @@ The inventory covers current additions and extensions to upstream features, with
 | 按用户与模型记忆 / Remembered choices          | 记忆搜索、图像、知识读取/写入、记忆和笔记开关，以及推理/模型控件选择；重置清除显式值，跨账号隔离，多模型临时选择不污染单模型偏好。                                                                       |
 | 命名图像引擎 / Named image engines             | 生成、编辑配对引用上游目录中的连接模型。连接自身决定访问和能力，旧配置保留稳定 ID、独立说明与编辑继承/禁用。配置凭据仅在管理员接口中提供。                                                               |
 | 独立聊天入口控制 / Chat access controls        | 管理员分别控制临时聊天与无会话上下文的 Direct API Chat，默认开启、管理员豁免；界面与公开 OpenAI/Ollama 路由同步约束。详见[访问控制](docs/chat-access-controls.md)。                                      |
-| 引用证据与缓存 / Citation evidence and caching | 搜索摘要、页面正文和导航结果明确区分；按回复首次出现编号，新引用随新工具结果追加，保存/审批/续写保留固定引用和既有输入前缀。                                                                             |
+| 引用证据与缓存 / Citation evidence and caching | 搜索摘要、页面正文和导航结果明确区分；新聊天按分支首次出现编号，旧聊天按回复编号，新引用随新工具结果追加，保存/审批/续写保留固定引用和既有输入前缀。                                                     |
 | 受保护的终端文件交付 / Terminal files          | `display_file` 提供绑定用户、连接与原始上下文的签名下载/图片链接及文件卡片；支持隔离 SVG 预览与源码查看。详见[文件交付](docs/TERMINAL_FILES.md)。                                                        |
 | 知识库写入 / Knowledge writes                  | 独立默认关闭的写入开关；在已有知识库创建 Markdown/文本，替换、局部编辑或追加检索文本，保留原始上传；部分索引失败如实报告。                                                                               |
 | 知识库直接导入 / Direct knowledge import       | 将网页、文件 URL 或当前管理员终端文件直接入库；源正文不经过模型消息，可处理超过模型上下文的文档，沿用解析器、大小/类型和实时权限限制。详见[写入与导入指南](docs/knowledge-write-tools.md)。              |
@@ -253,13 +261,14 @@ See the [compatibility guide](docs/gemini-tool-compatibility.md) for supported c
 ### 工具引用与输入缓存 / Tool citations and input caching
 
 联网工具的新来源随对应结果追加，连续搜索和抓取不再为更新引用而重写已有系统提示或历史消息。
-引用编号在当前回复内保持一致，保存、继续回复和工具审批后仍可使用；原始工具结果完整保留。
+新聊天的引用编号沿有效祖先链延续，旧聊天在每次回复时重新编号，保存、继续回复和工具审批后仍可使用；原始工具结果完整保留。
 这减少了引用处理引起的输入前缀变化；供应商缓存是否命中仍取决于模型、路由、缓存有效期和实际压缩等条件，
 不保证固定命中率或费用降幅。详见[修复记录与验证范围](docs/upstream/v0.11.4-tool-citation-cache-followup.md)。
 
 New web sources travel with their tool results. Repeated searches and page fetches preserve earlier
-instructions and messages while updating citations. Citation IDs remain consistent within each reply,
-including saved history, continuation and tool approval; original tool results remain intact.
+instructions and messages while updating citations. New saved chats carry citation IDs along the selected
+branch. Older chats restart numbering with each reply. Continuing or approving a tool preserves the
+existing IDs and original tool results.
 This reduces prefix changes caused by citation handling. Cache hits still depend on the model,
 provider routing, cache lifetime and actual compaction, with no guaranteed hit rate or cost reduction.
 See the [fix record and verification scope](docs/upstream/v0.11.4-tool-citation-cache-followup.md).
@@ -286,7 +295,7 @@ See the [continuation and Gemini signature guide](docs/gemini-cache-replay.md) f
 `reasoning_content`，关闭后不回传该字段，已有 `reasoning_details` 和 Gemini 签名独立保留。
 服务端 Chat Completions 将自动加载的记忆、技能和终端等上下文作为系统上下文发送，避免首轮合成工具调用
 触发 DeepSeek 思考模式的推理回传校验；模型实际生成的工具调用仍按原始推理回放。
-这是相对官方 v0.13.4 的关键传输差异：在角色转换和最终预算前处理，按服务端身份识别自动上下文，
+这是相对官方 v0.14.0 的关键传输差异：在角色转换和最终预算前处理，按服务端身份识别自动上下文，
 不按模型名猜测，也不改变 Responses、原生协议或已有审批快照。详见[D04a 技术决策与合并检查](docs/upstream/v0.13.3-private-context-followup.md)。
 **extra_body 兼容模式 / Extra body compatibility** 默认关闭；开启后展开自定义参数中的 `extra_body` 对象，
 显式顶层参数优先。缓存/会话标识字符串保持原值；请求过滤器每轮处理未重复加工的输入，模型提示词在本次请求内冻结。
@@ -298,7 +307,7 @@ Model settings offer **Replay reasoning content** (on by default), preserving on
 `reasoning_content`, independently of `reasoning_details` and Gemini signatures. Server Chat Completions
 sends automatically loaded memory, skills and terminal context as system context, avoiding synthetic
 first-turn tool calls that fail DeepSeek thinking validation. Actual model calls retain original reasoning.
-This retained difference from upstream v0.13.4 is protocol-scoped, runs before role conversion and final
+This retained difference from upstream v0.14.0 is protocol-scoped, runs before role conversion and final
 budgeting, and preserves frozen internal snapshots. See the [D04a technical decision](docs/upstream/v0.13.3-private-context-followup.md).
 **Extra body compatibility**
 (off by default) flattens an `extra_body` object with explicit top-level precedence. Cache/session strings
@@ -467,8 +476,8 @@ Apps 默认关闭；Tool Search、强制 MFA 和 Realtime 通话采用上游默�
 
 ### 重要 BUG 修复 / Important fixes
 
-以下列出相对官方 v0.13.4 仍有实现差异的重要修复，包括合并时发现的回归。
-源码、回归测试和全部分支独有提交见[审计记录](docs/upstream/v0.13.4-fork-audit.md)；测试文件的存在不等于本次已重跑整套应用验收。
+以下列出相对官方 v0.14.0 仍有实现差异的重要修复，包括合并时发现的回归。
+源码、回归测试和全部分支独有提交见[审计记录](docs/upstream/v0.14.0-fork-audit.md)；测试文件的存在不等于本次已重跑整套应用验收。
 These are retained fixes against the pinned upstream baseline; the audit links their implementation and tests.
 
 | 场景 / Scenario          | 修复后的行为 / Result                                                                                                                                            |
@@ -505,13 +514,13 @@ Upstream already supplies the base terminal identity forwarding, Tavily depth co
 version history, skill overviews, `.skill`, revision comparison and multi-model pairing. Their retained
 fork adaptations are listed separately; historical fork contributions remain traceable in the commit index.
 
-升级前阅读[依赖、配置和回滚检查](docs/upstream/v0.13.4-decisions.md#数据升级与回滚)。
-Read the [upgrade and rollback checks](docs/upstream/v0.13.4-decisions.md#数据升级与回滚) before upgrading.
+升级前阅读[依赖、配置和回滚检查](docs/upstream/v0.14.0-decisions.md#升级与恢复)。
+Read the [upgrade and rollback checks](docs/upstream/v0.14.0-decisions.md#升级与恢复) before upgrading.
 
 > [!NOTE]
-> 下方 pip 和官方容器示例安装上游发行物。使用此分支可[从本仓库构建](docs/DEVELOPMENT.md)。发布后，分支标准镜像为 `ghcr.io/compcj/open-webui:0.13.4-f1`，系列别名为 `0.13.4`。修订标签和系列标签均可使用 `-slim`、`-cuda`、`-cuda126`、`-ollama` 变体。
+> 下方 pip 和官方容器示例安装上游发行物。使用此分支可[从本仓库构建](docs/DEVELOPMENT.md)。发布后，分支标准镜像为 `ghcr.io/compcj/open-webui:0.14.0-f1`，系列别名为 `0.13.4`。修订标签和系列标签均可使用 `-slim`、`-cuda`、`-cuda126`、`-ollama` 变体。
 >
-> The pip and official container examples below install upstream releases. Build the fork from source, or use `ghcr.io/compcj/open-webui:0.13.4-f1` when published. The `0.13.4` alias follows this upstream series. Both tag forms support the same variant suffixes. [Development guide](docs/DEVELOPMENT.md)
+> The pip and official container examples below install upstream releases. Build the fork from source, or use `ghcr.io/compcj/open-webui:0.14.0-f1` when published. The `0.13.4` alias follows this upstream series. Both tag forms support the same variant suffixes. [Development guide](docs/DEVELOPMENT.md)
 
 ### Installation
 

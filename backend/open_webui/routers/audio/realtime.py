@@ -9,6 +9,7 @@ from urllib.parse import urlencode, urlsplit, urlunsplit
 import aiohttp
 from fastapi import APIRouter, HTTPException, WebSocket, WebSocketDisconnect
 from fastapi.security import HTTPAuthorizationCredentials
+from open_webui.utils.machines import machine_id_of
 from open_webui.config import BYPASS_ADMIN_ACCESS_CONTROL, DEFAULT_REALTIME_CALL_PROMPT_TEMPLATE
 from open_webui.env import AIOHTTP_CLIENT_SESSION_SSL, BYPASS_MODEL_ACCESS_CONTROL, ENABLE_FORWARD_USER_INFO_HEADERS
 from open_webui.models.chats import Chats
@@ -319,7 +320,9 @@ async def get_realtime_agent_model(ws, user, chat_id, model_id, terminal_id):
     parts = model_id.split(':', 3)
     if len(parts) != 4:
         raise ValueError('Invalid agent model')
-    candidates = await get_agent_models(ws, user, {'terminal_id': terminal_id, 'chat_id': chat_id}, provider=parts[2])
+    candidates = await get_agent_models(
+        ws, user, {'machine_id': terminal_id, 'terminal_id': terminal_id, 'chat_id': chat_id}, provider=parts[2]
+    )
     model = next((item for item in candidates if item['id'] == model_id), None)
     if model is None:
         raise ValueError('Agent model is unavailable in the selected terminal')
@@ -454,7 +457,7 @@ async def realtime_call(ws: WebSocket):
         if not isinstance(model_id, str):
             raise ValueError('Select a chat model')
         agent_model = model_id.startswith('agent:')
-        terminal_id = auth.get('terminal_id') if agent_model else None
+        terminal_id = machine_id_of(auth) if agent_model else None
         if agent_model:
             # Match HTTP chat authentication for terminal connections using session auth.
             ws.state.token = HTTPAuthorizationCredentials(scheme='Bearer', credentials=token)

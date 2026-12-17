@@ -7,6 +7,7 @@ import {
 import { APP_NAME } from '$lib/constants';
 import { type Writable, derived, get, writable } from 'svelte/store';
 import type { CommentTarget } from '$lib/apis/comments';
+import type { Team } from '$lib/apis/teams';
 import type { ModelConfig } from '$lib/apis';
 import type { Banner } from '$lib/types';
 import type { FolderDetails } from './folderStates';
@@ -17,6 +18,7 @@ import type { ToolFeaturesByModel } from '$lib/utils/tool-feature-preferences';
 import type { I18nOverrides } from '$lib/utils/translationDictionary';
 
 import emojiShortCodes from '$lib/emoji-shortcodes.json';
+import { isMachine } from '$lib/utils/machines';
 
 // Backend identity and session state
 export const WEBUI_NAME = writable(APP_NAME);
@@ -38,7 +40,17 @@ export const MODEL_DOWNLOAD_POOL = writable({});
 export const mobile = writable(false);
 
 export const socket: Writable<null | Socket> = writable(null);
-export const socketConnected: Writable<boolean> = writable(true);
+export const socketLost: Writable<boolean> = writable(false);
+
+// Runs when a lost connection comes back, not when it is first made.
+export const onSocketRestored = (callback: () => void) => {
+	let lost = false;
+	return socketLost.subscribe((value) => {
+		if (lost && !value) callback();
+		lost = value;
+	});
+};
+
 export const activeUserIds: Writable<null | string[]> = writable(null);
 export const USAGE_POOL: Writable<null | string[]> = writable(null);
 
@@ -75,7 +87,19 @@ type ChannelListItem = {
 export const channels = writable<ChannelListItem[]>([]);
 export const channelId = writable(null);
 
-export { chats, pinnedChats } from './chatList';
+export const teams = writable<Team[]>([]);
+
+export {
+	chats,
+	pinnedChats,
+	activity,
+	activityMoreWaiting,
+	refreshActivity,
+	activityView,
+	setActivityView,
+	activeFolders,
+	refreshActiveFolders
+} from './chatList';
 export const pinnedNotes = writable([]);
 export const tags = writable([]);
 export const folders = writable([]);
@@ -91,16 +115,17 @@ export type SelectedFolder = {
 };
 export const selectedFolder = writable<FolderDetails | null>(null);
 
-export const models: Writable<Model[]> = writable([]);
+// null until the first list has loaded; an empty list means there are no models
+export const models: Writable<Model[] | null> = writable(null);
 
 export const baseModels = derived(models, ($models) =>
-	$models.filter((model) => model.owned_by !== 'terminal')
+	($models ?? []).filter((model) => !isMachine(model.owned_by))
 );
 
 export const knowledge: Writable<null | Document[]> = writable(null);
 export const tools = writable(null);
 export const skills: Writable<null | any[]> = writable(null);
-export const terminalSkills: Writable<any[]> = writable([]);
+export const machineSkills: Writable<any[]> = writable([]);
 export type WorkspaceFunction = {
 	id: string;
 	name: string;
@@ -132,21 +157,13 @@ export type VideoModel = {
 export const videoModels: Writable<null | VideoModel[]> = writable(null);
 
 export type WorkspaceSection = 'models' | 'knowledge' | 'prompts' | 'skills' | 'tools';
-export type WorkspaceAction = {
-	id: string;
-	label: string;
-	href?: string;
-	onClick?: () => void | Promise<void>;
-	visible?: boolean;
-};
-
 export const adminUserCount: Writable<number | null> = writable(null);
 export const adminGroupCount: Writable<number | null> = writable(null);
 export const adminLeaderboardCount: Writable<number | null> = writable(null);
 export const adminFeedbackCount: Writable<number | null> = writable(null);
 
 export const toolServers: Writable<any[]> = writable([]);
-export const terminalServers: Writable<any[] | null> = writable(null);
+export const machines: Writable<any[] | null> = writable(null);
 
 // Persistent Pyodide worker for code interpreter FS
 export const pyodideWorker: Writable<Worker | null> = writable(null);
@@ -165,7 +182,7 @@ export const pinnedModels = derived([settings, config], ([$settings, $config]) =
 // Pins for models the user cannot see are kept in their settings but left out of the sidebar
 export const visiblePinnedModels = derived([pinnedModels, models], ([$pinnedModels, $models]) =>
 	$pinnedModels.filter((id) =>
-		$models.some((model) => model.id === id && !model.info?.meta?.hidden)
+		($models ?? []).some((model) => model.id === id && !model.info?.meta?.hidden)
 	)
 );
 
@@ -223,14 +240,14 @@ export const showEmbeds = writable(false);
 /** A voice call is open in the main chat's voice tab. */
 export const voiceCall = writable(false);
 export const showFileNav = writable<{
-	terminalId: string;
+	machineId: string;
 	directory: string;
 	chatId: string | null;
 } | null>(null);
 export type FileNavOpenRequest = string | { path: string; page?: number | null };
 export const showFileNavPath: Writable<FileNavOpenRequest | null> = writable(null);
 export const showFileNavDir: Writable<string | null> = writable(null);
-export const selectedTerminalId: Writable<string | null> = writable(null);
+export const selectedMachineId: Writable<string | null> = writable(null);
 
 export const artifactCode = writable(null);
 export const artifactContents = writable(null);
@@ -250,7 +267,13 @@ export const sideChatRequest = writable<{ parentId: string; prompt: string } | n
 /** Whether the main chat is temporary, or for a new chat, whether it starts as one. */
 export const temporaryChat = temporaryChatEnabled;
 export const openEmbeddedChatIds = writable<Set<string>>(new Set());
-export const chatTabRequest = writable<{ parentChatId: string; prompt: string } | null>(null);
+/** The saved chat whose tab is in front, when it is not the main chat. */
+export const activeChatTabId = writable<string | null>(null);
+/** A prompt the next new main chat sends. Set only by in-app actions, never from the URL. */
+export const newChatPrompt = writable<string | null>(null);
+export const chatTabRequest = writable<
+	{ parentChatId: string; prompt: string } | { folderId: string; chatId?: string } | null
+>(null);
 
 export type QueryData = {
 	query: string;
@@ -267,13 +290,13 @@ export const desktopEvent: Writable<DesktopEvent | null> = writable(null);
 
 export const isLastActiveTab = writable(true);
 
-export type Model = OpenAIModel | OllamaModel | ArenaModel | AgentModel;
+export type Model = OpenAIModel | OllamaModel | AgentModel | RouterModel;
 
 export interface AgentModel extends BaseModel {
 	legacy_id?: string | null;
-	owned_by: 'terminal';
+	owned_by: 'machine' | 'terminal'; // 'terminal' from older servers
 	agent: {
-		terminal_id: string;
+		machine_id: string;
 		// Built-in ids such as 'codex' or 'claude-code', or 'acp-<id>' for agents configured in Open Terminal.
 		provider: string;
 		model: string;
@@ -286,18 +309,14 @@ type BaseModel = {
 	info?: ModelConfig;
 	tags?: { name: string }[];
 	connection_type?: 'local' | 'external';
-	owned_by: 'ollama' | 'openai' | 'arena' | 'terminal';
+	owned_by: 'ollama' | 'openai' | 'router' | 'machine' | 'terminal';
 	preset?: boolean;
-	arena?: boolean;
+	router?: boolean;
 	direct?: boolean;
 	pipe?: boolean | Record<string, unknown>;
 	has_user_valves?: boolean;
 	filters?: { id: string; name: string; icon?: string; [key: string]: unknown }[];
 };
-
-export interface ArenaModel extends BaseModel {
-	owned_by: 'arena';
-}
 
 export interface OpenAIModel extends BaseModel {
 	owned_by: 'openai';
@@ -306,6 +325,11 @@ export interface OpenAIModel extends BaseModel {
 	// Set on the user's own connections, which the server reaches through their Tether.
 	owner_id?: string;
 	base_url?: string;
+}
+
+export interface RouterModel extends BaseModel {
+	owned_by: 'router';
+	router: true;
 }
 
 export interface OllamaModel extends BaseModel {
@@ -343,6 +367,13 @@ type OllamaModelDetails = {
 	quantization_level: string;
 };
 
+/** A section of the user's own in the sidebar's folder list, holding top-level folders. */
+export type FolderListSection = {
+	id: string;
+	name: string;
+	folderIds: string[];
+};
+
 type Settings = {
 	enableMessageQueue?: boolean;
 	pinnedModels?: string[];
@@ -351,6 +382,7 @@ type Settings = {
 		OPENAI_API_KEYS: string[];
 		OPENAI_API_CONFIGS: Record<string, any>;
 	};
+	tetherMachineUploads?: Record<string, 'default' | 'filesystem'>;
 	tetherTerminalUploads?: Record<string, 'default' | 'filesystem'>;
 	toolServers?: any[];
 	terminalServers?: {
@@ -372,6 +404,7 @@ type Settings = {
 	insertPromptAsRichText?: boolean;
 	collapseCodeBlocks?: boolean;
 	expandDetails?: boolean;
+	collapseIntermediateSteps?: boolean;
 	notificationSound?: boolean;
 	notificationSoundType?: NotificationSoundStyle;
 	notificationSoundAlways?: boolean;
@@ -403,7 +436,8 @@ type Settings = {
 	iframeSandboxAllowDownloads?: boolean;
 	scrollOnBranchChange?: boolean;
 	scrollOnResponseGeneration?: boolean;
-	terminalFileDisplay?: 'sidebar' | 'inline';
+	machineFileDisplay?: 'sidebar' | 'inline';
+	terminalFileDisplay?: 'sidebar' | 'inline'; // former name
 	chatBubble?: boolean;
 	copyFormatted?: boolean;
 	models?: string[];
@@ -430,6 +464,26 @@ type Settings = {
 	recentEmojis?: string[];
 	pinnedMenuItems?: string[];
 	pinnedNotesOrder?: string[];
+	/** Sidebar section ids ('models', 'notes', 'channels', 'folders', 'chats') in display order. */
+	sidebarSectionOrder?: string[];
+	/** Sidebar section ids the user has hidden. */
+	sidebarSectionHidden?: string[];
+	/** Folder page tab ids ('overview', 'files', 'chats', ...) in display order. */
+	folderTabOrder?: string[];
+	/** Folder page tab ids the user has hidden. */
+	folderTabHidden?: string[];
+	/** Folder ids in display order, by parent folder id ('root' for top-level folders and folderSections). */
+	folderOrder?: Record<string, string[]>;
+	/** Whose top-level folders the sidebar lists. */
+	folderOwner?: 'all' | 'yours' | 'shared';
+	/** Which machine's top-level folders the sidebar lists: 'all', 'none' or a machine id. */
+	folderMachine?: string;
+	/** How the sidebar orders folders; 'manual' follows folderOrder. */
+	folderSort?: 'manual' | 'name' | 'updated_at' | 'created_at';
+	/** How the sidebar groups top-level folders that aren't in a section. */
+	folderGroup?: 'none' | 'owner' | 'machine';
+	/** The user's own sections of top-level folders; folderOrder.root places them among folders. */
+	folderSections?: FolderListSection[];
 
 	defaultUploadContext?: 'full' | 'focused';
 
@@ -478,7 +532,8 @@ type Config = {
 		max_size?: number | null;
 		max_count?: number | null;
 		full_context?: boolean;
-		full_text_char_threshold?: number;
+		full_text_threshold?: number;
+		full_text_threshold_type?: string;
 		image_compression?: { width?: number | null; height?: number | null };
 	};
 	metadata?: {
@@ -491,20 +546,18 @@ type Config = {
 		tts: { engine: string; voice: string; split_on: string };
 	};
 	license_metadata: any;
+	user_count?: number;
 	status: boolean;
 	name: string;
 	version: string;
 	default_locale: string;
 	i18n?: I18nOverrides;
 	default_models: string;
+	fallback_default_models?: string | null;
 	default_pinned_models?: string | null;
 	default_prompt_suggestions: PromptSuggestion[] | null;
 	default_prompt_suggestions_i18n?: Record<string, { suggestion_prompts: PromptSuggestion[] }>;
 	features: {
-		enable_automations?: boolean;
-		enable_calendar?: boolean;
-		enable_folders?: boolean;
-		enable_channels?: boolean;
 		enable_user_status?: boolean;
 		enable_public_active_users_count?: boolean;
 		enable_password_change_form?: boolean;
@@ -512,7 +565,6 @@ type Config = {
 		enable_onedrive_business?: boolean;
 		enable_code_execution?: boolean;
 		enable_easter_eggs?: boolean;
-		enable_user_webhooks?: boolean;
 		enable_signup_password_confirmation: boolean;
 		enable_ldap: boolean;
 		enable_websocket: boolean;
@@ -547,13 +599,26 @@ type Config = {
 		enable_notes?: boolean;
 		enable_comments?: boolean;
 		enable_notifications?: boolean;
+		enable_channels?: boolean;
+		enable_teams?: boolean;
+		enable_tasks?: boolean;
+		enable_folders?: boolean;
+		enable_user_webhooks?: boolean;
+		enable_automations?: boolean;
+		enable_automation_webhooks?: boolean;
+		enable_automation_code?: boolean;
+		enable_calendar?: boolean;
+		enable_calendar_subscriptions?: boolean;
+		enable_calendar_caldav?: boolean;
+		enable_calendar_publishing?: boolean;
 		enable_subagents?: boolean;
+		enable_skill_lazy_loading?: boolean;
 		enable_plugins?: boolean;
 		enable_tools?: boolean;
 		enable_functions?: boolean;
 		enable_tool_servers?: boolean;
-		enable_terminal_servers?: boolean;
-		// The user's own terminals, models and tool servers come from their Tether.
+		enable_machines?: boolean;
+		// The user's own machines, models and tool servers come from their Tether.
 		tether?: boolean;
 		enable_apps?: boolean;
 		enable_autocomplete_generation: boolean;
@@ -566,6 +631,7 @@ type Config = {
 		enable_tether?: boolean;
 		terminal_preview_base_url?: string;
 		enable_version_update_check: boolean;
+		offline_mode: boolean;
 		enable_pyodide_file_persistence?: boolean;
 		folder_max_file_count?: number;
 		websocket_heartbeat_interval?: number | null;

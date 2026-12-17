@@ -171,10 +171,7 @@ async def test_context_usage_persists_accounting_without_a_status_notice():
 
 
 @pytest.mark.asyncio
-@pytest.mark.parametrize('embedded,normalized', [(True, True), (True, False), (False, True)])
-async def test_accounting_atomic_write_reload_preserves_originals_and_rejects_stale_sources(
-    tmp_path, embedded, normalized
-):
+async def test_accounting_atomic_write_reload_preserves_originals_and_rejects_stale_sources(tmp_path):
     from open_webui.utils import context_compaction_v2 as v2
 
     base = declarative_base()
@@ -275,24 +272,23 @@ async def test_accounting_atomic_write_reload_preserves_originals_and_rejects_st
             session.add(
                 Chat(
                     id='chat',
-                    chat={'history': {'messages': raw if embedded else {}, 'currentId': 'a'}},
+                    chat={},
                     current_message_id='a',
                 )
             )
-            if normalized:
-                for identity, data in raw.items():
-                    session.add(
-                        ChatMessage(
-                            id='chat-' + identity,
-                            chat_id='chat',
-                            role=data['role'],
-                            parent_id=data.get('parentId'),
-                            content=data['content'],
-                            output=data.get('output'),
-                            meta=data.get('meta'),
-                            status_history=data.get('statusHistory'),
-                        )
+            for identity, data in raw.items():
+                session.add(
+                    ChatMessage(
+                        id='chat-' + identity,
+                        chat_id='chat',
+                        role=data['role'],
+                        parent_id=data.get('parentId'),
+                        content=data['content'],
+                        output=data.get('output'),
+                        meta=data.get('meta'),
+                        status_history=data.get('statusHistory'),
                     )
+                )
             await session.commit()
         save = namespace['save_tool_budget_accounting']
         assert await save(table, 'chat', 'a', accounting)
@@ -313,32 +309,26 @@ async def test_accounting_atomic_write_reload_preserves_originals_and_rejects_st
             assert message['meta']['tool_budget_accounting']['model'] == newer
             assert message['meta']['tool_budget_accounting']['other'] == other
             assert message['content'] == 'original' and message['output'] == raw['a']['output']
-            if embedded:
-                chat = await session.get(Chat, 'chat')
-                embedded_message = chat.chat['history']['messages']['a']
-                assert embedded_message['statusHistory'] == raw['a']['statusHistory']
-                assert embedded_message['meta']['tool_budget_accounting']['model'] == newer
-            if normalized:
-                normalized_message = await session.get(ChatMessage, 'chat-a')
-                assert normalized_message.status_history == raw['a']['statusHistory']
-                assert normalized_message.meta['tool_budget_accounting']['model'] == newer
-        if normalized:
-            older = {**newer, 'recorded_at': 3}
-            newest = {**newer, 'recorded_at': 4, 'last_tool_batch': {'batch_id': 'concurrent-newest'}}
-            old_task = asyncio.create_task(save(table, 'chat', 'a', older), name='older-accounting')
-            await asyncio.wait_for(paused.wait(), timeout=3)
-            new_task = asyncio.create_task(save(table, 'chat', 'a', newest))
-            try:
-                await asyncio.wait_for(asyncio.shield(new_task), timeout=0.1)
-            except asyncio.TimeoutError:
-                pass  # A SQLite write transaction serializes the newer writer.
-            release.set()
-            await old_task
-            assert await new_task
-            async with sessions() as session:
-                stored = await session.get(ChatMessage, 'chat-a')
-                assert stored.meta['tool_budget_accounting']['model'] == newest
-            newer = newest
+            assert 'history' not in (await session.get(Chat, 'chat')).chat
+            normalized_message = await session.get(ChatMessage, 'chat-a')
+            assert normalized_message.status_history == raw['a']['statusHistory']
+            assert normalized_message.meta['tool_budget_accounting']['model'] == newer
+        older = {**newer, 'recorded_at': 3}
+        newest = {**newer, 'recorded_at': 4, 'last_tool_batch': {'batch_id': 'concurrent-newest'}}
+        old_task = asyncio.create_task(save(table, 'chat', 'a', older), name='older-accounting')
+        await asyncio.wait_for(paused.wait(), timeout=3)
+        new_task = asyncio.create_task(save(table, 'chat', 'a', newest))
+        try:
+            await asyncio.wait_for(asyncio.shield(new_task), timeout=0.1)
+        except asyncio.TimeoutError:
+            pass  # A SQLite write transaction serializes the newer writer.
+        release.set()
+        await old_task
+        assert await new_task
+        async with sessions() as session:
+            stored = await session.get(ChatMessage, 'chat-a')
+            assert stored.meta['tool_budget_accounting']['model'] == newest
+        newer = newest
         # A stale browser save has no accounting field, including normalized-only chats.
         methods = [
             copy.deepcopy(n)
@@ -356,14 +346,25 @@ async def test_accounting_atomic_write_reload_preserves_originals_and_rejects_st
         for item in methods:
             if item.name != '_chat_transaction':
                 item.decorator_list = []
+
+        async def read_messages(chat_id, *args, db):
+            return (await snapshot_in_session(db, chat_id))['messages_map']
+
+        table._without_history = lambda chat: {
+            key: value for key, value in chat.items() if key not in ('history', 'messages')
+        }
         namespace.update(
             asynccontextmanager=asynccontextmanager,
             get_async_db=context,
             time=time,
             select=select,
-            ChatModel=SimpleNamespace(model_validate=lambda row: row),
+            ChatModel=SimpleNamespace(model_validate=lambda row: SimpleNamespace(model_copy=lambda update: update)),
             get_output_text=lambda output: '',
-            ChatMessages=SimpleNamespace(upsert_message=AsyncMock()),
+            ChatMessages=SimpleNamespace(
+                upsert_message=AsyncMock(),
+                get_messages_map_by_chat_id=read_messages,
+                get_messages_map_by_message_ids=read_messages,
+            ),
         )
         exec(
             compile(
@@ -399,13 +400,8 @@ async def test_accounting_atomic_write_reload_preserves_originals_and_rejects_st
         )
         async with sessions() as session:
             chat = await session.get(Chat, 'chat')
-            assert chat.chat['history']['messages']['a']['meta']['tool_budget_accounting']['model'] == newer
-        # Completion upsert also must recover server metadata from normalized-only state.
-        if not embedded:
-            async with sessions() as session:
-                chat = await session.get(Chat, 'chat')
-                chat.chat = {'history': {'messages': {}, 'currentId': 'a'}}
-                await session.commit()
+            assert 'history' not in chat.chat
+            assert (await session.get(ChatMessage, 'chat-a')).meta['tool_budget_accounting']['model'] == newer
         assert (
             await namespace['upsert_message_to_chat_by_id_and_message_id'](
                 table, 'chat', 'a', {'content': 'completed answer', 'meta': {'client': True}}
@@ -417,12 +413,7 @@ async def test_accounting_atomic_write_reload_preserves_originals_and_rejects_st
         assert saved_data['meta']['tool_budget_accounting']['model'] == newer
         async with sessions() as session:
             # Source edits reject the write without touching content/output/meta.
-            if normalized:
-                (await session.get(ChatMessage, 'chat-u')).content = 'edited task'
-            if embedded:
-                chat = await session.get(Chat, 'chat')
-                chat.chat['history']['messages']['u']['content'] = 'edited task'
-                flag_modified(chat, 'chat')
+            (await session.get(ChatMessage, 'chat-u')).content = 'edited task'
             await session.commit()
         assert not await save(table, 'chat', 'a', {**newer, 'recorded_at': 4})
     finally:
@@ -584,6 +575,7 @@ async def test_actual_normalized_writer_keeps_newer_accounting_at_final_write(tm
         error = Column(JSON)
         usage = Column(JSON)
         context_summary = Column(Text)
+        data = Column(JSON)
         created_at = Column(Integer)
 
     engine = create_async_engine('sqlite+aiosqlite:///' + str(tmp_path / 'final-writer.db'))
@@ -654,7 +646,15 @@ async def test_actual_normalized_writer_keeps_newer_accounting_at_final_write(tm
         for n in cls.body
         if isinstance(n, (ast.FunctionDef, ast.AsyncFunctionDef))
         and n.name
-        in {'_apply_message_data', '_build_message', '_lock_message_writes', 'upsert_message', 'upsert_messages'}
+        in {
+            '_apply_message_data',
+            '_build_message',
+            '_lock_message_writes',
+            'upsert_message',
+            'upsert_messages',
+            '_message_to_dict',
+        }
+        or isinstance(n, ast.Assign)
     ]
     exec(
         compile(
@@ -725,7 +725,7 @@ async def test_actual_normalized_writer_keeps_newer_accounting_at_final_write(tm
         async with engine.begin() as connection:
             await connection.run_sync(base.metadata.create_all)
         async with sessions() as session:
-            session.add(Chat(id='chat', chat={'history': {'messages': raw, 'currentId': 'a'}}, current_message_id='a'))
+            session.add(Chat(id='chat', chat={}, current_message_id='a'))
             for identity, message in raw.items():
                 session.add(
                     ChatMessage(

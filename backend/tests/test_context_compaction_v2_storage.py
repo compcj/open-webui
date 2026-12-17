@@ -72,8 +72,9 @@ async def database(tmp_path):
                 await connection.run_sync(base.metadata.create_all)
             raw = {'id': 'u', 'role': 'user', 'content': 'original'}
             async with sessions() as session:
+                await session.execute(chat.insert().values(id='chat', chat={}, current_message_id='u'))
                 await session.execute(
-                    chat.insert().values(id='chat', chat={'history': {'messages': {'u': raw}}}, current_message_id='u')
+                    message.insert().values(id='chat-u', chat_id='chat', role=raw['role'], content=raw['content'])
                 )
                 await session.commit()
             yield model.ChatContextCheckpoints, helpers, sessions, chat, message
@@ -104,11 +105,7 @@ async def test_persist_isolated_by_model_and_rejects_stale_version_or_source(dat
     assert await store.list_checkpoints('chat', 'another') == []
     assert await store.save_checkpoint({**data, 'model_id': 'another'}, expected_version=0)
     async with sessions() as session:
-        await session.execute(
-            chat.update().values(
-                chat={'history': {'messages': {'u': {'id': 'u', 'role': 'user', 'content': 'edited'}}}}
-            )
-        )
+        await session.execute(message.update().values(content='edited'))
         await session.commit()
     assert await store.save_checkpoint(data, expected_version=1) is None
     assert (await store.list_checkpoints('chat', 'model'))[0]['summary'] == 'handoff'

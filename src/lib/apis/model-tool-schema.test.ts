@@ -161,11 +161,11 @@ describe('personal connection discovery', () => {
 	it('honors both model catalog signatures and keeps base listings server-only', async () => {
 		appConfig.set({ features: { enable_direct_connections: true } } as any);
 		settings.set({ directConnections: connections([{ model_ids: ['personal'] }]) });
-		const context = { terminalId: 'template:server:shell', chatId: 'saved', cwd: '/w' };
+		const context = { machineId: 'template:server:shell', chatId: 'saved', cwd: '/w' };
 		const data = await getModels('token', false, true, context);
 		expect(data.map((model: { id: string }) => model.id)).toEqual(['personal']);
 		expect(vi.mocked(fetch).mock.calls[0][0]).toContain(
-			'terminal_id=template%3Aserver%3Ashell&chat_id=saved&cwd=%2Fw&refresh=true'
+			'machine_id=template%3Aserver%3Ashell&chat_id=saved&cwd=%2Fw&refresh=true'
 		);
 		const base = await getModels('token', true);
 		expect(base).toEqual([]);

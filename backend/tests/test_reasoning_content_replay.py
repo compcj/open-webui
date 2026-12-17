@@ -112,7 +112,7 @@ async def test_nonstream_persists_exact_field(replay, reason):
     ctx = {
         'request': SimpleNamespace(state=SimpleNamespace()),
         'form_data': {'model': 'test'},
-        'user': SimpleNamespace(),
+        'user': SimpleNamespace(id='actor'),
         'events': [],
         'metadata': {'chat_id': 'saved-chat', 'message_id': 'reply'},
         'event_emitter': AsyncMock(),

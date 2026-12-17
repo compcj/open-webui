@@ -3,7 +3,7 @@ import { parse } from 'svelte/compiler';
 import { ScriptTarget, transpileModule } from 'typescript';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { config, settings, user } from '$lib/stores';
-import { resolveTerminalTarget, setCwd } from '$lib/apis/terminal';
+import { resolveMachineTarget, setCwd, type MachineTarget } from '$lib/apis/machines';
 
 const source = readFileSync(new URL('./Chat.svelte', import.meta.url), 'utf8');
 const statements: any[] = parse(source).instance!.content.body;
@@ -23,18 +23,20 @@ const registration = statements
 	.join('\n');
 
 let storage: { token: string; getItem: () => string };
-const createChat = (sendCwd = setCwd) =>
+const createChat = (
+	sendCwd: (target: MachineTarget, path: string) => ReturnType<typeof setCwd> = setCwd
+) =>
 	new Function(
 		'deps',
 		transpileModule(
 			`
-			const {resolveTerminalTarget, setCwd, localStorage} = deps;
+			const {resolveMachineTarget, setCwd, localStorage} = deps;
 			const contexts = new Map(), setContext = (key, value) => contexts.set(key, value);
 			const $config = {features:{enable_tool_servers:true,enable_direct_integrations:true}};
 			const $settings = {terminalServers:[{url:'https://terminal.example.test',key:'direct-token'}]};
 			const selectedModels = ['model'];
-			const $terminalServers = [{id:'server'}], $i18n = {t: value => value};
-			let $user = {id:'actor'}, temporaryTerminalCredential = null, initializedTerminalChatId = null;
+			const $machines = [{id:'server'}], $i18n = {t: value => value};
+			let $user = {id:'actor'}, temporaryMachineCredential = null, initializedMachineChatId = null;
 			const temporaryController = {
 				identity:{id:'side-independent-scope',epoch:'epoch-1',revision:1},
 				get chatId(){return this.identity ? 'temporary:' + this.identity.id : null;}
@@ -42,9 +44,9 @@ const createChat = (sendCwd = setCwd) =>
 			const prepareTemporaryCopy = () => {};
 			${declaration('temporaryContext')}
 			${registration}
-			${declaration('initializeTerminalDirectory')}
+			${declaration('initializeMachineDirectory')}
 			return {
-				initialize:initializeTerminalDirectory,
+				initialize:initializeMachineDirectory,
 				context:contexts.get('temporary-context'),
 				invalidate:(change) => {
 					if(change === 'actor') $user = {id:'other-actor'};
@@ -54,7 +56,7 @@ const createChat = (sendCwd = setCwd) =>
 			};`,
 			{ compilerOptions: { target: ScriptTarget.ES2022 } }
 		).outputText
-	)({ resolveTerminalTarget, setCwd: sendCwd, localStorage: storage });
+	)({ resolveMachineTarget, setCwd: sendCwd, localStorage: storage });
 
 beforeEach(() => {
 	storage = { token: 'actor-token', getItem: () => storage.token };
@@ -82,10 +84,10 @@ describe('new chat terminal working directory', () => {
 	it('sends the page-owned temporary identity through the real terminal request headers', async () => {
 		const chat = createChat();
 		await chat.initialize('temporary:side-independent-scope', {
-			terminalId: 'server',
+			machineId: 'server',
 			currentDirectory: '/workspace'
 		});
-		expect(fetch).toHaveBeenCalledWith(expect.stringContaining('/terminals/server/files/cwd'), {
+		expect(fetch).toHaveBeenCalledWith(expect.stringContaining('/machines/server/files/cwd'), {
 			method: 'POST',
 			headers: {
 				Authorization: 'Bearer actor-token',
@@ -107,10 +109,10 @@ describe('new chat terminal working directory', () => {
 			});
 			await expect(
 				chat.initialize('temporary:side-independent-scope', {
-					terminalId: 'server',
+					machineId: 'server',
 					currentDirectory: '/workspace'
 				})
-			).rejects.toThrow('Terminal context changed');
+			).rejects.toThrow('Machine context changed');
 			expect(fetch).not.toHaveBeenCalled();
 		}
 	);
@@ -123,7 +125,7 @@ describe('new chat terminal working directory', () => {
 		} as any);
 		await expect(
 			createChat().initialize('saved-chat', {
-				terminalId: 'https://terminal.example.test',
+				machineId: 'https://terminal.example.test',
 				currentDirectory: '/workspace'
 			})
 		).rejects.toThrow('Terminal Not Found');
@@ -133,8 +135,8 @@ describe('new chat terminal working directory', () => {
 	it.each([
 		['saved-chat', 'server', 'actor-token'],
 		['temporary:side-independent-scope', 'https://terminal.example.test', 'direct-token']
-	])('preserves %s credentials for %s', async (chatId, terminalId, token) => {
-		await createChat().initialize(chatId, { terminalId, currentDirectory: '/workspace' });
+	])('preserves %s credentials for %s', async (chatId, machineId, token) => {
+		await createChat().initialize(chatId, { machineId, currentDirectory: '/workspace' });
 		const [, request] = vi.mocked(fetch).mock.calls[0];
 		expect(request?.headers).toEqual({
 			Authorization: `Bearer ${token}`,

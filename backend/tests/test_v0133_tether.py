@@ -47,7 +47,7 @@ async def test_disabled_tether_discovery_does_not_contact_relay():
         get=AsyncMock(
             side_effect=lambda key, default=None: {
                 'tether.enable': False,
-                'terminal_server.connections': configured,
+                'machines.connections': configured,
             }.get(key, default)
         )
     )

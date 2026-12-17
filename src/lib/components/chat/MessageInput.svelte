@@ -2,13 +2,9 @@
 	import type { ContextUsage } from '$lib/utils/context-compaction';
 	import ContextUsageStatus from './MessageInput/ContextUsageStatus.svelte';
 	import type { ImageGenerationEngineOption } from '$lib/apis/images';
-	import { resolveTerminalTarget } from '$lib/apis/terminal';
-	import type { TerminalContext } from '$lib/types';
-	import {
-		estimateTokens,
-		estimateMessagesTokens,
-		estimateUsageGrowth
-	} from '$lib/utils/contextUsage';
+	import { resolveMachineTarget } from '$lib/apis/machines';
+	import type { MachineContext } from '$lib/types';
+	import { estimateRequestTokens, getContextBreakdown } from '$lib/utils/contextUsage';
 	import { resolveLocalizedFunction } from '$lib/utils/localizedContent';
 	import { functions as localizedFunctions } from '$lib/stores';
 	import DOMPurify from 'dompurify';
@@ -25,11 +21,12 @@
 	dayjs.extend(duration);
 	dayjs.extend(relativeTime);
 
-	import { onMount, onDestroy, tick, getContext, createEventDispatcher } from 'svelte';
+	import { onDestroy, onMount, tick, getContext, createEventDispatcher } from 'svelte';
+	import { writable } from 'svelte/store';
 	import type { Writable } from 'svelte/store';
 
 	import { createPicker, getAuthToken } from '$lib/utils/google-drive-picker';
-	import { pickAndDownloadFile } from '$lib/utils/onedrive-file-picker';
+	import { pickAndDownloadFiles } from '$lib/utils/onedrive-file-picker';
 	import { KokoroWorker } from '$lib/workers/KokoroWorker';
 
 	const dispatch = createEventDispatcher();
@@ -42,8 +39,9 @@
 		voiceCall,
 		tools,
 		skills,
-		terminalServers,
+		machines,
 		user as _user,
+		embed,
 		showTabs,
 		showSettings,
 		showFileNavDir,
@@ -60,7 +58,6 @@
 		isHeicImage,
 		normalizeImageFile,
 		compressImage,
-		copyToClipboard,
 		createMessagesList,
 		extractContentFromFile,
 		extractCurlyBraceWords,
@@ -69,19 +66,13 @@
 		getCurrentDateTime,
 		getFormattedDate,
 		getFormattedTime,
-		getUsageTokenCount,
 		getUserPosition,
 		getUserTimezone,
 		getWeekday,
 		isRasterImageContentType
 	} from '$lib/utils';
 	import { uploadFile } from '$lib/apis/files';
-	import {
-		filesystemFile,
-		getCwd,
-		templatesApi,
-		uploadNewFileToTerminal
-	} from '$lib/apis/terminal';
+	import { filesystemFile, getCwd, templatesApi, uploadNewFileToMachine } from '$lib/apis/machines';
 	import { isSavedChatId } from '$lib/utils/chatId';
 	import { generateAutoCompletion } from '$lib/apis';
 	import { deleteFileById } from '$lib/apis/files';
@@ -109,7 +100,7 @@
 	import { supportsModelControls } from '$lib/utils/model-controls';
 	import ModelControls from './MessageInput/ModelControls.svelte';
 
-	import ToolServersModal from './ToolServersModal.svelte';
+	import ConnectorsModal from './ConnectorsModal.svelte';
 	import SkillsModal from './SkillsModal.svelte';
 
 	import RichTextInput from '../common/RichTextInput.svelte';
@@ -136,7 +127,7 @@
 		getContextToolAvailability,
 		type ContextToolFeature
 	} from '$lib/utils/tool-feature-preferences';
-	import TerminalMenu from './MessageInput/TerminalMenu.svelte';
+	import MachineMenu from './MessageInput/MachineMenu.svelte';
 	import PlusAlt from '../icons/PlusAlt.svelte';
 	import Dropdown from '../common/Dropdown.svelte';
 
@@ -153,14 +144,16 @@
 	import Skeleton from './Messages/Skeleton.svelte';
 	import Expand from '../icons/Expand.svelte';
 	import QueuedMessageItem from './MessageInput/QueuedMessageItem.svelte';
-	import TaskList from './Messages/ResponseMessage/TaskList.svelte';
+	import TodoList from './Messages/ResponseMessage/TodoList.svelte';
+	import StatusDetails from './StatusDetails.svelte';
 	import { getChatContext } from '$lib/components/chat/context';
+	import { machineIdOf } from '$lib/utils/machines';
 
 	const { models, temporary, getCurrentDirectory } = getChatContext();
 
 	const i18n: any = getContext('i18n');
-	export let selectedTerminalId: Pick<Writable<string | null>, 'subscribe' | 'set'>;
-	export let terminalSkills: Writable<any[]>;
+	export let selectedMachineId: Pick<Writable<string | null>, 'subscribe' | 'set'>;
+	export let machineSkills: Writable<any[]>;
 
 	export let onUpload: Function = (e) => {};
 	export let onChange: Function = () => {};
@@ -185,17 +178,21 @@
 	export let stopResponse: Function;
 	export let compactHandler: Function = () => {};
 	export let statusHandler: Function = () => {};
-	export let forkHandler: Function = () => {};
+	export let forkHandler: Function | null = null;
 	export let chatId = '';
 	export let inputId = 'chat-input';
 	export let messagesContainerId = 'messages-container';
 	export let onTemporaryChange: ((value: boolean) => void) | null = null;
-	export let terminalContext: TerminalContext | null = null;
-	export let terminalSelectionEnabled = true;
+	export let machineContext: MachineContext | null = null;
+	export let machineSelectionEnabled = true;
 	export let contextUsage: ContextUsage | null = null;
 	export let contextCompactionMode: 'off' | 'legacy' | 'v2' = 'off';
+	export let disabled = false;
 	export let contextCompactionEnabled = false;
 	export let embedded = false;
+	export let autofocus = true;
+	// Recorded audio goes to the host when given (note chats), otherwise it is attached to the message.
+	export let onRecordedAudio: ((file: File) => unknown) | null = null;
 	export let callActive = false;
 	export let callEnabled = true;
 
@@ -223,19 +220,19 @@
 	let selectedModelIds = [];
 	$: selectedModelIds = atSelectedModel !== undefined ? [atSelectedModel.id] : selectedModels;
 	$: reasoningEffortModels = selectedModelIds
-		.map((id) => $models.find((model) => model.id === id))
+		.map((id) => ($models ?? []).find((model) => model.id === id))
 		.filter(
 			(model): model is Model =>
 				!!model && !supportsModelControls(model) && getAvailableReasoningEffort(model).length > 0
 		);
 	$: hasChatVariables = selectedModelIds.some(
 		(modelId) =>
-			($models.find((model) => model.id === modelId)?.info?.meta?.chat_variables_schema?.fields
-				?.length ?? 0) > 0
+			(($models ?? []).find((model) => model.id === modelId)?.info?.meta?.chat_variables_schema
+				?.fields?.length ?? 0) > 0
 	);
 
 	export let history;
-	export let taskIds: string[] | null = null;
+	export let runIds: string[] | null = null;
 	export let askUser: AskUserPrompt = {
 		show: false,
 		questions: [],
@@ -247,9 +244,11 @@
 
 	$: isActive =
 		!askUser?.show &&
-		((taskIds && taskIds.length > 0) ||
+		((runIds && runIds.length > 0) ||
 			(history.currentId && history.messages[history.currentId]?.done != true) ||
 			generating);
+	const isActiveStore = writable(false);
+	$: isActiveStore.set(isActive);
 	$: canCompact = !!history?.currentId;
 	$: canSide =
 		($_user?.role === 'admin' ||
@@ -312,8 +311,8 @@
 	}[] = [];
 	export let oauthRedirectHandler: Function = () => {};
 
-	let showTerminalMenu = false;
-	let terminalControlsInMenu = false;
+	let showMachineMenu = false;
+	let machineControlsInMenu = false;
 
 	function fitControlLabels(controls: HTMLElement) {
 		let frame: number;
@@ -327,8 +326,8 @@
 				// Measure all labels together so separate controls cannot compete for the same space.
 				for (const label of labels) label.style.display = '';
 				if (directoryControl) directoryControl.style.display = '';
-				terminalControlsInMenu = controls.scrollWidth > controls.clientWidth;
-				if (terminalControlsInMenu) {
+				machineControlsInMenu = controls.scrollWidth > controls.clientWidth;
+				if (machineControlsInMenu) {
 					for (const label of labels) label.style.display = 'none';
 					if (directoryControl) directoryControl.style.display = 'none';
 				}
@@ -359,7 +358,7 @@
 	export let onQueueEdit: (id: string) => void = () => {};
 	export let onQueueDelete: (id: string) => void = () => {};
 	export let onUpdate: (data?: { file?: any }) => void = () => {};
-	export let chatTasks = [];
+	export let chatTodos: any[] = [];
 
 	let inputContent: { md: string; html: string; json?: any } | null = null;
 
@@ -370,7 +369,6 @@
 
 	let showValvesModal = false;
 	let showStatusPanel = false;
-	let copiedStatusChatId = false;
 	let selectedValvesType = 'tool'; // 'tool' or 'function'
 	let selectedValvesItemId = null;
 	let showInputMenu = false;
@@ -386,7 +384,10 @@
 	$: chatInputDraft = {
 		prompt,
 		files: files
-			.filter((file) => file.type !== 'image' && !(file.file instanceof File))
+			.filter(
+				(file) =>
+					file.type !== 'image' && !(file.file instanceof File) && file.status !== 'uploading'
+			)
 			.map((file) => {
 				return {
 					...file,
@@ -582,7 +583,7 @@
 
 	export const setText = (text: string = '') => {
 		chatInputElement?.setText(text);
-		if (!$mobile && !$voiceCall) {
+		if (autofocus && !$mobile && !$voiceCall) {
 			focus();
 		}
 	};
@@ -612,15 +613,8 @@
 		focus({ preventScroll: true });
 	};
 
-	const formatTokenCount = (value: number) => {
-		if (value >= 1_000_000) return `${trimNumber(value / 1_000_000)}m`;
-		if (value >= 1_000) return `${trimNumber(value / 1_000)}k`;
-		return String(value ?? 0);
-	};
-
-	const trimNumber = (value: number) =>
-		value >= 10 ? String(Math.round(value)) : value.toFixed(1).replace(/\.0$/, '');
-
+	import { copyToClipboard } from '$lib/utils';
+	let copiedStatusChatId = false;
 	const getLocalContextUsage = (chatHistory: typeof history, system: string) => {
 		if (!chatHistory?.currentId) {
 			return null;
@@ -631,42 +625,14 @@
 			return null;
 		}
 
-		let summary = '';
-		let startIdx = 0;
-		for (let idx = 0; idx < messages.length; idx += 1) {
-			const value = messages[idx]?.contextSummary ?? messages[idx]?.context_summary;
-			if (contextCompactionMode === 'legacy' && typeof value === 'string' && value.trim()) {
-				summary = value;
-				startIdx = idx;
-			}
-		}
-
-		const activeMessages = messages.slice(startIdx);
-		let estimatedTokens = estimateTokens(system);
-		let hasUsageCheckpoint = false;
-
-		for (let idx = activeMessages.length - 1; idx >= 0; idx -= 1) {
-			const usage = activeMessages[idx]?.usage ?? activeMessages[idx]?.info?.usage;
-			const usageTokens = getUsageTokenCount(usage);
-			if (contextCompactionMode === 'legacy' && usageTokens) {
-				hasUsageCheckpoint = true;
-				estimatedTokens =
-					usageTokens +
-					estimateUsageGrowth(activeMessages[idx]) +
-					estimateMessagesTokens(activeMessages.slice(idx + 1));
-				break;
-			}
-		}
-
-		if (!hasUsageCheckpoint) {
-			estimatedTokens += estimateTokens(summary) + estimateMessagesTokens(activeMessages);
-		}
+		const estimatedTokens = estimateRequestTokens(messages, system);
 
 		return {
 			tokens: estimatedTokens,
 			estimated_tokens: estimatedTokens,
 			threshold: null,
 			percent: null,
+			breakdown: getContextBreakdown(messages, estimatedTokens) ?? undefined,
 			source: 'estimated'
 		};
 	};
@@ -684,20 +650,8 @@
 		contextCompactionMode === 'v2'
 			? contextUsage
 			: (contextUsage ?? getLocalContextUsage(history, $settings?.system ?? ''));
-	$: contextHasThreshold = Number(statusContextUsage?.threshold) > 0;
-	$: contextPercent = contextHasThreshold
-		? Math.max(0, Math.round(statusContextUsage?.percent ?? 0))
-		: null;
-	$: contextTokens = formatTokenCount(
-		statusContextUsage?.estimated_tokens || statusContextUsage?.tokens || 0
-	);
-	$: contextValue = statusContextUsage
-		? contextHasThreshold
-			? `${contextPercent}% ${contextTokens}/${formatTokenCount(statusContextUsage.threshold ?? 0)}`
-			: `${contextTokens} ${$i18n.t('tokens')}`
-		: $i18n.t('unknown');
-	$: contextBarPercent = contextHasThreshold ? Math.min(contextPercent, 100) : 0;
-
+	const statusUsageStore = writable<any>(null);
+	$: statusUsageStore.set(statusContextUsage);
 	const getCommand = () => {
 		const chatInput = document.getElementById(inputId);
 		let word = '';
@@ -832,6 +786,8 @@
 
 	let loaded = false;
 	let recording = false;
+	let audioRecording = false;
+	let audioRecordingDisplayMedia = false;
 
 	let isComposing = false;
 	// Safari has a bug where compositionend is not triggered correctly #16615
@@ -942,7 +898,7 @@
 
 	let fileUploadEnabled: boolean = true;
 	$: fileUploadEnabled =
-		(getFilesystemUploadTerminal($selectedTerminalId, $terminalServers, $settings) ||
+		(getFilesystemUploadMachine($selectedMachineId, $machines) ||
 			fileUploadCapableModels.length === selectedModelIds.length) &&
 		($_user?.role === 'admin' || $_user?.permissions?.chat?.file_upload);
 
@@ -974,30 +930,30 @@
 		modelCapabilitiesById
 	);
 
-	// With no terminal yet, the menu still shows when the user may create one: it holds New terminal.
-	let canCreateTerminal = false;
-	$: if (
-		$config?.features?.enable_tool_servers &&
-		$terminalServers &&
-		!$terminalServers.some((t) => t.id)
-	)
+	// With no machine yet, the menu still shows when the user may create one: it holds New machine.
+	let canCreateMachine = false;
+	$: if ($config?.features?.enable_tool_servers && $machines && !$machines.some((t) => t.id))
 		templatesApi('/connections')
-			.then((rows) => (canCreateTerminal = rows.length > 0))
-			.catch(() => (canCreateTerminal = false));
-	$: showTerminalSelector =
+			.then((rows) => (canCreateMachine = rows.length > 0))
+			.catch(() => (canCreateMachine = false));
+	$: showMachineSelector =
 		$config?.features?.enable_tool_servers &&
-		(($terminalServers ?? []).some((t) => t.id) || canCreateTerminal);
+		(($machines ?? []).some((t) => t.id) || canCreateMachine || !!$selectedMachineId);
+	// Otherwise admins still find Machine in the + menu, which explains how to set one up.
+	$: showMachineMenuItem = showMachineSelector
+		? machineControlsInMenu
+		: $config?.features?.enable_tool_servers && $_user?.role === 'admin';
 
 	let canCreateSkill: boolean = false;
 	$: canCreateSkill = selectedModelIds.every(
 		(id) =>
 			(modelCapabilitiesById[id]?.builtin_tools ?? true) &&
-			($models.find((model) => model.id === id)?.info?.meta?.builtinTools?.skills ?? true)
+			(($models ?? []).find((model) => model.id === id)?.info?.meta?.builtinTools?.skills ?? true)
 	);
 
 	let toggleFilters = [];
 	$: toggleFilters = (atSelectedModel?.id ? [atSelectedModel.id] : selectedModels)
-		.map((id) => ($models.find((model) => model.id === id) || {})?.filters ?? [])
+		.map((id) => (($models ?? []).find((model) => model.id === id) || {})?.filters ?? [])
 		.reduce((acc, filters) => acc.filter((f1) => filters.some((f2) => f2.id === f1.id)));
 
 	$: showInputSelections = $settings?.showInputSelections ?? false;
@@ -1005,14 +961,26 @@
 	let showToolsButton = false;
 	$: showToolsButton = ($tools ?? []).length > 0;
 
+	// Lazy loading lists every skill to native models, so picking skills changes nothing.
 	let showSkillsButton = false;
 	$: showSkillsButton =
-		($skills ?? []).some((skill) => skill.is_active) ||
-		($terminalSkills ?? []).some((skill) => skill.is_active);
+		(($skills ?? []).some((skill) => skill.is_active) ||
+			($machineSkills ?? []).some((skill) => skill.is_active)) &&
+		!(
+			$config?.features?.enable_skill_lazy_loading &&
+			canCreateSkill &&
+			selectedModelIds.every(
+				(id) =>
+					(params?.function_calling ||
+						$settings?.params?.function_calling ||
+						($models ?? []).find((model) => model.id === id)?.info?.params?.function_calling) !==
+					'legacy'
+			)
+		);
 
 	let showWebSearchButton = false;
 	$: contextToolAvailability = getContextToolAvailability(
-		selectedModelIds.filter(Boolean).map((id) => $models.find((model) => model.id === id)),
+		selectedModelIds.filter(Boolean).map((id) => ($models ?? []).find((model) => model.id === id)),
 		$config?.features,
 		$_user
 	);
@@ -1043,7 +1011,7 @@
 
 	let showCodeInterpreterButton = false;
 	$: showCodeInterpreterButton =
-		!$selectedTerminalId &&
+		!$selectedMachineId &&
 		selectedModelIds.length === codeInterpreterCapableModels.length &&
 		$config?.features?.enable_code_interpreter &&
 		($_user.role === 'admin' || $_user?.permissions?.features?.code_interpreter);
@@ -1070,8 +1038,8 @@
 		if (filterIds.length !== selectedFilterIds.length) selectedFilterIds = filterIds;
 	}
 
-	// Disable code interpreter when terminal is active (mutually exclusive)
-	$: if ($selectedTerminalId && codeInterpreterEnabled) {
+	// Disable code interpreter when a machine is active (mutually exclusive)
+	$: if ($selectedMachineId && codeInterpreterEnabled) {
 		codeInterpreterEnabled = false;
 	}
 
@@ -1122,13 +1090,13 @@
 	};
 
 	const temporaryContext: any = getContext('temporary-context');
-	const getFilesystemUploadTerminal = (
-		selectedId = $selectedTerminalId,
-		servers: any[] | null = $terminalServers,
+	const getFilesystemUploadMachine = (
+		selectedId = $selectedMachineId,
+		servers: any[] | null = $machines,
 		settingsValue = $settings,
 		sessionId: string | null = chatId
 	) => {
-		if (!terminalSelectionEnabled || !selectedId) return null;
+		if (!machineSelectionEnabled || !selectedId) return null;
 		const server = (servers ?? []).find((item) => item.id === selectedId);
 		const direct = server
 			? undefined
@@ -1137,10 +1105,12 @@
 				);
 		const configured = server ?? direct;
 		const mode = selectedId.startsWith('tether:')
-			? (settingsValue?.tetherTerminalUploads?.[selectedId] ?? configured?.config?.chat_uploads)
+			? (settingsValue?.tetherMachineUploads?.[selectedId] ??
+				settingsValue?.tetherTerminalUploads?.[selectedId] ??
+				configured?.config?.chat_uploads)
 			: configured?.config?.chat_uploads;
 		if (!configured || mode !== 'filesystem' || configured.contexts?.chat === false) return null;
-		const target = resolveTerminalTarget(
+		const target = resolveMachineTarget(
 			selectedId,
 			servers ?? [],
 			temporaryContext?.terminalCredential(localStorage.token, sessionId) ?? localStorage.token,
@@ -1157,21 +1127,21 @@
 			: null;
 	};
 
-	let terminalUploadAlive = true;
-	const terminalUploadOperations = new WeakMap<object, symbol>();
+	let machineUploadAlive = true;
+	const machineUploadOperations = new WeakMap<object, symbol>();
 	onDestroy(() => {
-		terminalUploadAlive = false;
+		machineUploadAlive = false;
 	});
-	const uploadTerminalFile = async (fileItem: any, sessionId: string | null) => {
+	const uploadMachineFile = async (fileItem: any, sessionId: string | null) => {
 		const operation = Symbol();
-		terminalUploadOperations.set(fileItem, operation);
+		machineUploadOperations.set(fileItem, operation);
 		const targetChat = chatId,
 			actor = $_user?.id,
 			token = localStorage.token,
-			selectedTerminal = $selectedTerminalId;
-		const terminal = getFilesystemUploadTerminal(
-			fileItem.terminal_id,
-			$terminalServers,
+			selectedTerminal = $selectedMachineId;
+		const terminal = getFilesystemUploadMachine(
+			machineIdOf(fileItem),
+			$machines,
 			$settings,
 			sessionId
 		);
@@ -1179,23 +1149,23 @@
 			targetKey = terminal?.key,
 			targetModel = terminal?.context.modelId;
 		const isCurrent = () => {
-			const current = getFilesystemUploadTerminal(
-				fileItem.terminal_id,
-				$terminalServers,
+			const current = getFilesystemUploadMachine(
+				machineIdOf(fileItem),
+				$machines,
 				$settings,
 				sessionId
 			);
 			return (
-				terminalUploadAlive &&
+				machineUploadAlive &&
 				chatId === targetChat &&
 				$_user?.id === actor &&
 				localStorage.token === token &&
-				$selectedTerminalId === selectedTerminal &&
+				$selectedMachineId === selectedTerminal &&
 				current?.configuredUrl === targetUrl &&
 				current?.context.modelId === targetModel &&
 				current?.key === targetKey &&
 				files.includes(fileItem) &&
-				terminalUploadOperations.get(fileItem) === operation
+				machineUploadOperations.get(fileItem) === operation
 			);
 		};
 		fileItem.status = 'uploading';
@@ -1213,14 +1183,14 @@
 				throw new Error($i18n.t('A saved chat is required for this terminal'));
 
 			const cwd =
-				getCurrentDirectory?.(fileItem.terminal_id) ||
-				(terminalContext?.terminalId === fileItem.terminal_id
-					? terminalContext?.currentDirectory
+				getCurrentDirectory?.(machineIdOf(fileItem) ?? null) ||
+				(machineContext?.machineId === machineIdOf(fileItem)
+					? machineContext?.currentDirectory
 					: null) ||
 				(await getCwd(terminal))?.cwd;
 			if (!isCurrent()) return null;
 			if (!cwd) throw new Error($i18n.t('Could not determine the upload folder.'));
-			const uploadedFile = await uploadNewFileToTerminal(terminal, cwd, fileItem.file);
+			const uploadedFile = await uploadNewFileToMachine(terminal, cwd, fileItem.file);
 			if (!isCurrent()) return null;
 			if (!uploadedFile) throw new Error($i18n.t('Failed to upload file.'));
 
@@ -1252,7 +1222,7 @@
 			(item) => item.status === 'pending' && item.file instanceof File
 		)) {
 			if (chatId !== sessionId) return false;
-			const uploaded = await uploadTerminalFile(fileItem, sessionId);
+			const uploaded = await uploadMachineFile(fileItem, sessionId);
 			if (uploaded === null) return false;
 			if (!uploaded) {
 				fileItem.status = 'pending';
@@ -1263,15 +1233,53 @@
 		return !files.some((item) => item.status === 'pending' && item.file instanceof File);
 	};
 
+	const recordedAudioHandler = async (file: File) => {
+		if (onRecordedAudio) await onRecordedAudio(file);
+		else await uploadFileHandler(file);
+	};
+
+	const recordActions = {
+		record: async () => {
+			try {
+				let stream = await navigator.mediaDevices.getUserMedia({ audio: true }).catch((err) => {
+					toast.error(
+						$i18n.t(`Permission denied when accessing microphone: {{error}}`, { error: err })
+					);
+					return null;
+				});
+				if (stream) {
+					stream.getTracks().forEach((track) => track.stop());
+					audioRecordingDisplayMedia = false;
+					audioRecording = true;
+				}
+				stream = null;
+			} catch {
+				toast.error($i18n.t('Permission denied when accessing microphone'));
+			}
+		},
+		captureAudio: () => {
+			audioRecordingDisplayMedia = true;
+			audioRecording = true;
+		}
+	};
+
+	// A file's tab offers its context only while the file is still here to be sent
+	const attachedFiles = writable<any[]>([]);
+	$: attachedFiles.set(files);
+	onDestroy(() => {
+		attachedFiles.set([]);
+		if ($embed?.file?.attachedFiles === attachedFiles) embed.set(null);
+	});
+
 	const uploadFileHandler = async (file, process = true, itemData = {}) => {
 		if ($_user?.role !== 'admin' && !($_user?.permissions?.chat?.file_upload ?? true)) {
 			toast.error($i18n.t('You do not have permission to upload files.'));
 			return null;
 		}
 
-		const filesystemUploadTerminal = getFilesystemUploadTerminal();
+		const filesystemUploadMachine = getFilesystemUploadMachine();
 
-		if (!filesystemUploadTerminal && fileUploadCapableModels.length !== selectedModelIds.length) {
+		if (!filesystemUploadMachine && fileUploadCapableModels.length !== selectedModelIds.length) {
 			toast.error($i18n.t('Model(s) do not support file upload'));
 			return null;
 		}
@@ -1289,7 +1297,7 @@
 			error: '',
 			itemId: tempItemId,
 			// Stamp the user's default upload mode so the sent payload carries it;
-			// the per-file toggle in FileItemModal can still override it afterwards.
+			// the per-file toggle in FileContextSwitch can still override it afterwards.
 			...($settings?.defaultUploadContext === 'full' ? { context: 'full' } : {}),
 			...itemData
 		};
@@ -1301,18 +1309,18 @@
 
 		files = [...files, fileItem];
 
-		if (filesystemUploadTerminal) {
+		if (filesystemUploadMachine) {
 			fileItem.type = 'filesystem';
 			fileItem.file = file;
-			fileItem.terminal_id = $selectedTerminalId;
+			fileItem.machine_id = $selectedMachineId;
 			fileItem.session_id = chatId || null;
-			if (!chatId && filesystemUploadTerminal.scope === 'chat') {
+			if (!chatId && filesystemUploadMachine.scope === 'chat') {
 				fileItem.status = 'pending';
 				files = files;
 				return;
 			}
 
-			if ((await uploadTerminalFile(fileItem, fileItem.session_id)) === false) {
+			if ((await uploadMachineFile(fileItem, fileItem.session_id)) === false) {
 				files = files.filter((item) => item?.itemId !== tempItemId);
 			}
 			return;
@@ -1381,7 +1389,6 @@
 			if (content === null) {
 				fileItem.status = 'error';
 				fileItem.error = $i18n.t('Failed to extract content from the file.');
-				toast.error($i18n.t('Failed to extract content from the file.'));
 				files = files.filter((item) => item?.itemId !== tempItemId);
 				onUpdate({ file: fileItem });
 				return null;
@@ -1466,8 +1473,8 @@
 
 					// If user/settings want compression, pick their preferred size.
 					if (settingsCompression) {
-						width = settings?.imageCompressionSize?.width ?? null;
-						height = settings?.imageCompressionSize?.height ?? null;
+						width = settings?.imageCompressionSize?.width || null;
+						height = settings?.imageCompressionSize?.height || null;
 					}
 
 					// Apply config limits as an upper bound if any
@@ -1485,7 +1492,14 @@
 					return imageUrl;
 				};
 
-				const imageFile = isHeicImage(file) ? await convertHeicToJpeg(file) : file;
+				const imageFile = isHeicImage(file)
+					? await convertHeicToJpeg(file).catch(() => null)
+					: file;
+				if (!imageFile) {
+					toast.error($i18n.t('Failed to read file'));
+					return;
+				}
+
 				let reader = new FileReader();
 
 				reader.onload = async (event) => {
@@ -1558,11 +1572,11 @@
 		// (e.g. Notes, Workspace, pinned Models), which also set 'text/plain'.
 		if (
 			e.dataTransfer?.types?.includes('Files') ||
-			e.dataTransfer?.types?.includes('application/x-terminal-file') ||
+			e.dataTransfer?.types?.includes('application/x-machine-file') ||
 			e.dataTransfer?.types?.includes('application/x-open-webui-drag')
 		) {
 			dragged = true;
-			if (e.dataTransfer?.types.includes('application/x-terminal-file'))
+			if (e.dataTransfer?.types.includes('application/x-machine-file'))
 				e.dataTransfer.dropEffect = 'copy';
 		} else {
 			dragged = false;
@@ -1579,14 +1593,14 @@
 	const onDrop = async (e: DragEvent) => {
 		if (!isAttachmentDrop(e)) return;
 		e.preventDefault();
-		const terminalFiles = e.dataTransfer?.getData('application/x-terminal-file');
-		if (terminalFiles) {
+		const machineFiles = e.dataTransfer?.getData('application/x-machine-file');
+		if (machineFiles) {
 			e.stopPropagation();
 			dragged = false;
 			try {
 				if ($_user?.role !== 'admin' && !($_user?.permissions?.chat?.file_upload ?? true))
 					throw new Error($i18n.t('You do not have permission to upload files.'));
-				const entries = JSON.parse(terminalFiles);
+				const entries = JSON.parse(machineFiles);
 				if (
 					!Array.isArray(entries) ||
 					entries.some(
@@ -1595,26 +1609,19 @@
 							typeof entry.path !== 'string' ||
 							!entry.path ||
 							typeof entry.name !== 'string' ||
-							typeof entry.terminal_id !== 'string' ||
-							!entry.terminal_id ||
+							typeof machineIdOf(entry) !== 'string' ||
+							!machineIdOf(entry) ||
 							(entry.session_id !== null && typeof entry.session_id !== 'string')
 					)
 				)
 					throw new Error($i18n.t('Invalid file attachment.'));
 				const attachments = entries.map((entry) =>
-					filesystemFile(entry, entry.terminal_id, entry.session_id)
+					filesystemFile(entry, machineIdOf(entry)!, entry.session_id)
 				);
 				const existing = files.filter((file) => file.type === 'filesystem');
-				const terminalId = existing[0]?.terminal_id ?? attachments[0]?.terminal_id;
-				if (
-					attachments.some(
-						(file) =>
-							file.terminal_id !== terminalId || (file.session_id && file.session_id !== chatId)
-					)
-				)
-					throw new Error(
-						$i18n.t('Attached files must belong to this chat and the same terminal.')
-					);
+				const machineId = machineIdOf(existing[0]) ?? machineIdOf(attachments[0]);
+				if (attachments.some((file) => machineIdOf(file) !== machineId))
+					throw new Error($i18n.t('Attached files must belong to this chat and the same machine.'));
 				const additions = attachments.filter(
 					(file, index) =>
 						!existing.some((item) => (item.path ?? item.url ?? item.id) === file.path) &&
@@ -1695,7 +1702,7 @@
 					return;
 				} else if (data.type === 'model' && data.id) {
 					// Find the model from the store and set as @-selected model
-					const model = $models.find((m) => m.id === data.id);
+					const model = ($models ?? []).find((m) => m.id === data.id);
 					if (model) {
 						if (onModelMention) onModelMention(model);
 						else atSelectedModel = model;
@@ -1778,10 +1785,10 @@
 				render: getSuggestionRenderer(CommandSuggestionList, {
 					modelId: () => selectedModels[0] ?? null,
 					i18n,
-					selectedTerminalId,
-					terminalSkills,
+					selectedMachineId,
+					machineSkills,
 					fileUploadEnabled: () => fileUploadEnabled,
-					filesystemEnabled: () => terminalSelectionEnabled,
+					filesystemEnabled: () => machineSelectionEnabled,
 					onSelect: (e) => {
 						const { type, data } = e;
 
@@ -1852,6 +1859,7 @@
 							'fork',
 							'status',
 							'comments',
+							'record',
 							'side',
 							'model',
 							'compare',
@@ -1869,32 +1877,34 @@
 				render: getSuggestionRenderer(CommandSuggestionList, {
 					modelId: () => selectedModels[0] ?? null,
 					i18n,
-					selectedTerminalId,
-					terminalSkills,
+					selectedMachineId,
+					machineSkills,
 					canCompact: () => !!history?.currentId && contextCompactionEnabled,
-					compactDisabled: () => isActive,
+					compactDisabled: isActiveStore,
 					canStatus: () => !!history?.currentId,
 					canComments: () => canComments,
 					canSide: () => canSide,
 					canFork: () =>
+						!!forkHandler &&
 						!!history?.currentId &&
 						!$temporary &&
 						($_user?.role === 'admin' || ($_user?.permissions?.chat?.import ?? true)),
-					forkDisabled: () => isActive,
+					forkDisabled: isActiveStore,
 					canTemporary: () => canToggleTemporary,
 					hasChatContent: hasChatContent,
 					canCreateSkill: () => canCreateSkill,
 					temporaryEnabled: () => $temporary === true,
-					contextUsage: () => statusContextUsage,
+					contextUsage: statusUsageStore,
 					onCompact: compactHandler,
 					onStatus: statusHandler,
 					onComments: openComments,
+					onRecord: () => recordActions.record(),
 					onSide: () => {
 						if (!canSide) return;
 						chatTabRequest.set({ parentChatId: chatId, prompt: '' });
 						showTabs.set('chat');
 					},
-					onFork: forkHandler,
+					onFork: () => forkHandler?.(),
 					onModel: () => modelSelector?.open(),
 					onCompare: openComparison,
 					onSettings: () => showSettings.set(true),
@@ -1940,8 +1950,8 @@
 				render: getSuggestionRenderer(CommandSuggestionList, {
 					modelId: () => selectedModels[0] ?? null,
 					i18n,
-					selectedTerminalId,
-					terminalSkills,
+					selectedMachineId,
+					machineSkills,
 					fileUploadEnabled: () => fileUploadEnabled,
 					onSelect: (e) => {
 						const { type, data } = e;
@@ -1983,8 +1993,8 @@
 				render: getSuggestionRenderer(CommandSuggestionList, {
 					modelId: () => selectedModels[0] ?? null,
 					i18n,
-					selectedTerminalId,
-					terminalSkills,
+					selectedMachineId,
+					machineSkills,
 					onSelect: (e) => {
 						focus({ preventScroll: true });
 					},
@@ -2008,8 +2018,8 @@
 				render: getSuggestionRenderer(CommandSuggestionList, {
 					modelId: () => selectedModels[0] ?? null,
 					i18n,
-					selectedTerminalId,
-					terminalSkills,
+					selectedMachineId,
+					machineSkills,
 					onSelect: (e) => {
 						focus({ preventScroll: true });
 					},
@@ -2022,7 +2032,7 @@
 		loaded = true;
 
 		window.setTimeout(() => {
-			if (!$mobile && !$voiceCall) {
+			if (autofocus && !$mobile && !$voiceCall) {
 				const chatInput = document.getElementById(inputId);
 				chatInput?.focus();
 			}
@@ -2082,13 +2092,13 @@
 	/>
 {/if}
 
-<ToolServersModal
+<ConnectorsModal
 	bind:show={showTools}
 	{selectedToolIds}
 	onConnect={(id) =>
 		oauthRedirectHandler({ id, serverId: id.split(':').at(-1), authType: 'mcp' }, chatInputDraft)}
 />
-<SkillsModal bind:show={showSkills} {selectedSkillIds} {terminalSkills} />
+<SkillsModal bind:show={showSkills} {selectedSkillIds} {machineSkills} />
 
 <InputVariablesModal
 	bind:show={showInputVariablesModal}
@@ -2115,7 +2125,6 @@
 	bind:value={prompt}
 	bind:inputContent
 	onChange={(content) => {
-		console.log(content);
 		chatInputElement?.setContent(content?.json ?? null);
 	}}
 	onClose={async () => {
@@ -2135,12 +2144,12 @@
 				<div class="relative">
 					{#if typingUsers.length > 0}
 						<div
-							class="absolute -top-7 inset-x-0 pointer-events-none select-none bg-linear-to-t from-white dark:from-gray-900 to-transparent pb-2.5"
+							class="absolute -top-7 inset-x-0 pointer-events-none select-none bg-linear-to-t from-base-0 dark:from-base-900 to-transparent pb-2.5"
 						>
 							<div class="text-xs px-1 mt-1.5 flex items-center gap-1.5">
 								<Skeleton size="xs" />
 								<div class="min-w-0 truncate">
-									<span class="font-normal text-black dark:text-white">
+									<span class="font-normal text-base-1000 dark:text-base-0">
 										{typingUsers.map((user) => user.name).join(', ')}
 									</span>
 									{typingUsers.length === 1 ? $i18n.t('is typing...') : $i18n.t('are typing...')}
@@ -2150,11 +2159,11 @@
 					{/if}
 					{#if autoScroll === false && history?.currentId}
 						<div
-							class=" absolute -top-12 left-0 right-0 flex justify-center z-30 pointer-events-none"
+							class=" absolute -top-12 start-0 end-0 flex justify-center z-30 pointer-events-none"
 						>
 							<button
 								aria-label={$i18n.t('Scroll to bottom')}
-								class=" bg-white border border-gray-100 dark:border-none dark:bg-white/20 p-1.5 rounded-full pointer-events-auto"
+								class=" bg-base-0 border border-base-100 dark:border-none dark:bg-base-0/20 p-1.5 rounded-full pointer-events-auto"
 								on:click={() => {
 									autoScroll = true;
 									scrollToBottom();
@@ -2204,36 +2213,56 @@
 						}}
 					/>
 
-					<div class={recording ? '' : 'hidden'}>
-						<VoiceRecording
-							confirmButtonId={inputId === 'chat-input'
-								? 'confirm-recording-button'
-								: `${inputId}-confirm-recording-button`}
-							bind:recording
-							onCancel={async () => {
-								recording = false;
+					<!-- pb-2 matches the form's gap-1.5 + mb-0.5 below the composer card. -->
+					<div class={recording || audioRecording ? 'pb-2' : 'hidden'}>
+						<div class={recording ? '' : 'hidden'}>
+							<VoiceRecording
+								confirmButtonId={inputId === 'chat-input'
+									? 'confirm-recording-button'
+									: `${inputId}-confirm-recording-button`}
+								bind:recording
+								onCancel={async () => {
+									recording = false;
 
-								await tick();
-								focus({ preventScroll: true });
-							}}
-							onConfirm={async (data) => {
-								const { text, filename } = data;
+									await tick();
+									focus({ preventScroll: true });
+								}}
+								onConfirm={async (data) => {
+									const { text, filename } = data;
 
-								recording = false;
+									recording = false;
 
-								await tick();
-								await insertTextAtCursor(`${text}`);
-								await tick();
-								focus({ preventScroll: true });
+									await tick();
+									await insertTextAtCursor(`${text}`);
+									await tick();
+									focus({ preventScroll: true });
 
-								if ($settings?.speechAutoSend ?? false) {
-									dispatch('submit', prompt);
-								}
-							}}
-						/>
+									if ($settings?.speechAutoSend ?? false) {
+										dispatch('submit', prompt);
+									}
+								}}
+							/>
+						</div>
+						{#if audioRecording}
+							<VoiceRecording
+								confirmButtonId={`${inputId}-confirm-audio-recording-button`}
+								bind:recording={audioRecording}
+								transcribe={false}
+								displayMedia={audioRecordingDisplayMedia}
+								echoCancellation={false}
+								noiseSuppression={false}
+								onCancel={() => {
+									audioRecording = false;
+								}}
+								onConfirm={async (data) => {
+									audioRecording = false;
+									if (data?.file) await recordedAudioHandler(data.file);
+								}}
+							/>
+						{/if}
 					</div>
 					<form
-						class="w-full flex flex-col gap-1.5 {recording ? 'hidden' : ''}"
+						class="w-full flex flex-col gap-1.5 {recording || audioRecording ? 'hidden' : ''}"
 						on:submit|preventDefault={() => {
 							dispatch('submit', prompt);
 						}}
@@ -2269,16 +2298,16 @@
 						{/if}
 
 						<!-- Task list display -->
-						{#if isActive && chatTasks.length > 0}
+						{#if isActive && chatTodos.length > 0}
 							<div class="mx-1">
-								<TaskList tasks={chatTasks} />
+								<TodoList todos={chatTodos} />
 							</div>
 						{/if}
 
 						<!-- Queued messages display -->
 						{#if messageQueue.length > 0}
 							<div
-								class="mb-1 mx-2 py-0.5 px-1.5 rounded-2xl bg-white dark:bg-gray-900/60 border border-gray-100 dark:border-gray-800/50 overflow-x-hidden overflow-y-auto max-h-[25vh]"
+								class="mb-1 mx-2 py-0.5 px-1.5 rounded-2xl bg-base-0 dark:bg-base-900/60 border border-base-100 dark:border-base-800/50 overflow-x-hidden overflow-y-auto max-h-[25vh]"
 							>
 								{#each messageQueue as queuedMessage (queuedMessage.id)}
 									<QueuedMessageItem
@@ -2295,15 +2324,15 @@
 						{/if}
 
 						{#if showStatusPanel}
-							<div class="mx-1 rounded-2xl bg-white text-xs dark:bg-gray-900">
+							<div class="mx-1 rounded-2xl bg-base-0 text-xs dark:bg-base-900">
 								<div class="flex items-center justify-between px-3 py-1.5">
-									<div class="flex items-center gap-1.5 text-xs text-gray-700 dark:text-gray-300">
+									<div class="flex items-center gap-1.5 text-xs text-base-700 dark:text-base-300">
 										<span>{$i18n.t('Status')}</span>
 									</div>
 
 									<button
 										type="button"
-										class="text-xs text-gray-400 transition-colors hover:text-gray-600 dark:hover:text-gray-300"
+										class="text-xs text-base-400 transition-colors hover:text-base-600 dark:hover:text-base-300"
 										on:click={() => {
 											showStatusPanel = false;
 										}}
@@ -2328,11 +2357,11 @@
 										</div>
 									{/if}
 
-									{#if chatTasks.length}
+									{#if chatTodos.length}
 										<div class="flex min-h-5 items-center gap-3 text-gray-600 dark:text-gray-400">
 											<span class="min-w-0 flex-1 truncate">{$i18n.t('Tasks')}</span>
 											<span class="font-mono text-[0.625rem] text-gray-400 dark:text-gray-600">
-												{chatTasks.length}
+												{chatTodos.length}
 											</span>
 										</div>
 									{/if}
@@ -2360,22 +2389,25 @@
 						<div
 							id={inputId === 'chat-input' ? 'message-input-container' : `${inputId}-wrapper`}
 							data-composer-id={inputId}
+							inert={disabled && !isActive}
 							class="flex-1 flex flex-col relative w-full shadow-[0_6px_24px_-4px_rgba(0,0,0,0.1)] rounded-3xl border {$temporary
-								? 'border-dashed border-gray-300/70 dark:border-gray-700/70'
-								: ' border-gray-200/60 dark:border-gray-800/40'} {($settings?.highContrastMode ??
+								? 'border-dashed border-base-300/70 dark:border-base-700/70'
+								: ' border-base-200/60 dark:border-base-800/40'} {($settings?.highContrastMode ??
 							false)
 								? 'focus-within:outline focus-within:outline-2 focus-within:-outline-offset-2 focus-within:outline-blue-500 [&_.ProseMirror:focus-visible]:outline-none!'
-								: ''}  transition px-0.5 bg-white/80 dark:bg-[oklch(0.24_0_0)]/90 backdrop-blur-md dark:text-gray-100"
-							dir={($settings?.chatDirection?.toLowerCase() ?? 'auto') as 'ltr' | 'rtl' | 'auto'}
+								: ''} {disabled && !isActive
+								? 'opacity-60'
+								: ''} transition px-0.5 bg-base-0/80 dark:bg-[color-mix(in_oklab,var(--color-base-850)_55%,var(--color-base-900))]/90 backdrop-blur-md dark:text-base-100"
+							dir={$settings?.chatDirection === 'auto' ? undefined : $settings?.chatDirection}
 						>
 							{#if atSelectedModel !== undefined}
-								<div class="px-2.5 pt-2.5 text-left w-full flex flex-col z-10">
+								<div class="px-2.5 pt-2.5 text-start w-full flex flex-col z-10">
 									<div class="flex items-center justify-between w-full">
-										<div class="pl-[0.0625rem] flex items-center gap-2 text-sm dark:text-gray-500">
+										<div class="ps-[0.0625rem] flex items-center gap-2 text-sm dark:text-base-500">
 											<img
 												alt={$i18n.t('model profile')}
-												class="size-3.5 max-w-[1.75rem] object-cover rounded-full"
-												src={`${WEBUI_API_BASE_URL}/models/model/profile/image?id=${$models.find((model) => model.id === atSelectedModel.id).id}&lang=${$i18n.language}`}
+												class="size-3.5 max-w-[1.75rem] object-cover rounded"
+												src={`${WEBUI_API_BASE_URL}/models/model/profile/image?id=${($models ?? []).find((model) => model.id === atSelectedModel.id).id}&lang=${$i18n.language}&v=${($models ?? []).find((model) => model.id === atSelectedModel.id)?.info?.updated_at}`}
 											/>
 											<div class="translate-y-[0.5px]">
 												<span class="">{atSelectedModelName}</span>
@@ -2383,10 +2415,11 @@
 										</div>
 										<div>
 											<button
-												class="flex items-center dark:text-gray-500"
+												class="flex items-center dark:text-base-500"
 												aria-label={$i18n.t('Remove Selected Model')}
 												on:click={() => {
 													atSelectedModel = undefined;
+													focus();
 												}}
 											>
 												<XMark />
@@ -2419,7 +2452,7 @@
 													/>
 													{#if selectedModelIds.length !== visionCapableModels.length}
 														<Tooltip
-															className=" absolute top-1 left-1"
+															className=" absolute top-1 start-1"
 															content={$i18n.t('{{ models }}', {
 																models: selectedModelIds
 																	.filter((id) => !visionCapableModels.includes(id))
@@ -2442,9 +2475,9 @@
 														</Tooltip>
 													{/if}
 												</div>
-												<div class=" absolute -top-1 -right-1">
+												<div class=" absolute -top-1 -end-1">
 													<button
-														class=" bg-white text-black border border-white rounded-full {($settings?.highContrastMode ??
+														class=" bg-base-0 text-base-1000 border border-base-0 rounded-full {($settings?.highContrastMode ??
 														false)
 															? ''
 															: 'hover-reveal transition'}"
@@ -2453,6 +2486,7 @@
 														on:click={() => {
 															files.splice(fileIdx, 1);
 															files = files;
+															focus();
 														}}
 													>
 														<svg
@@ -2470,6 +2504,7 @@
 												</div>
 											</div>
 										{:else}
+											<!-- A chat tab that has not started has no tab of its own to open beside -->
 											<FileItem
 												item={file}
 												name={file.name}
@@ -2480,10 +2515,16 @@
 												edit={true}
 												small={true}
 												modal={['file', 'collection'].includes(file?.type)}
+												chatId={embedded && !chatId ? null : chatId}
+												tabOptions={{
+													attachedFiles,
+													onAttachmentChange: () => (files = files)
+												}}
 												on:dismiss={async () => {
 													// Remove from UI state
 													files.splice(fileIdx, 1);
 													files = files;
+													focus();
 												}}
 												on:click={() => {
 													console.log(file);
@@ -2498,7 +2539,7 @@
 								{#if prompt.split('\n').length > 2}
 									<button
 										type="button"
-										class="absolute top-2.5 right-3 z-20 p-1 rounded-lg hover:bg-gray-100/50 dark:hover:bg-gray-800/50"
+										class="absolute top-2.5 end-3 z-20 p-1 rounded-lg hover:bg-base-100/50 dark:hover:bg-base-800/50"
 										aria-label={$i18n.t('Expand input')}
 										on:click={() => {
 											showInputModal = true;
@@ -2509,7 +2550,7 @@
 								{/if}
 
 								<div
-									class="scrollbar-hidden rtl:text-right ltr:text-left bg-transparent dark:text-gray-100 outline-hidden w-full pb-0.5 px-1 resize-none h-fit max-h-96 overflow-auto {files.length ===
+									class="scrollbar-hidden rtl:text-right ltr:text-left bg-transparent dark:text-base-100 outline-hidden w-full pb-0.5 px-1 resize-none h-fit max-h-96 overflow-auto {files.length ===
 									0
 										? atSelectedModel !== undefined
 											? 'pt-1'
@@ -2533,6 +2574,7 @@
 													json={true}
 													richText={$settings?.richTextInput ?? true}
 													messageInput={true}
+													{autofocus}
 													followUpSuggestion={!generating &&
 													history?.messages?.[history?.currentId]?.role === 'assistant' &&
 													history?.messages?.[history?.currentId]?.done
@@ -2582,6 +2624,7 @@
 													}}
 													on:keydown={async (event) => {
 														const e: KeyboardEvent = event.detail.event;
+														if (e.isComposing || e.keyCode === 229) return;
 
 														const isCtrlPressed = e.ctrlKey || e.metaKey; // metaKey is for Cmd key on Mac
 														const suggestionsContainerElement =
@@ -2721,16 +2764,16 @@
 										{chatId}
 										bind:files
 										selectedModels={selectedModelIds}
-										fileUploadCapableModels={getFilesystemUploadTerminal(
-											$selectedTerminalId,
-											$terminalServers,
-											$settings
+										fileUploadCapableModels={getFilesystemUploadMachine(
+											$selectedMachineId,
+											$machines
 										)
 											? selectedModelIds
 											: fileUploadCapableModels}
 										{visionCapableModels}
 										{toolApprovalMode}
 										{onToolApprovalModeChange}
+										{recordActions}
 										{screenCaptureHandler}
 										{inputFilesHandler}
 										uploadFilesHandler={() => {
@@ -2738,14 +2781,19 @@
 										}}
 										uploadGoogleDriveHandler={async () => {
 											try {
-												const fileData = await createPicker();
-												if (fileData) {
-													const file = new File([fileData.blob], fileData.name, {
-														type: fileData.blob.type
-													});
-													await uploadFileHandler(file);
+												const maxCount = $config?.file?.max_count ?? null;
+												const filesData = await createPicker(
+													maxCount !== null ? Math.max(1, maxCount - files.length) : undefined
+												);
+												if (filesData) {
+													await inputFilesHandler(filesData.files);
+													for (const error of filesData.errors) {
+														toast.error(
+															$i18n.t('Error accessing Google Drive: {{error}}', { error })
+														);
+													}
 												} else {
-													console.log('No file was selected from Google Drive');
+													console.log('No files were selected from Google Drive');
 												}
 											} catch (error) {
 												console.error('Google Drive Error:', error);
@@ -2758,24 +2806,33 @@
 										}}
 										uploadOneDriveHandler={async (authorityType) => {
 											try {
-												const fileData = await pickAndDownloadFile(authorityType);
-												if (fileData) {
-													const file = new File([fileData.blob], fileData.name, {
-														type: fileData.blob.type || 'application/octet-stream'
-													});
-													await uploadFileHandler(file);
+												const maxCount = $config?.file?.max_count ?? null;
+												const filesData = await pickAndDownloadFiles(
+													authorityType,
+													maxCount !== null ? Math.max(1, maxCount - files.length) : undefined
+												);
+												if (filesData) {
+													await inputFilesHandler(filesData.files);
+													for (const error of filesData.errors) {
+														toast.error($i18n.t('Error accessing OneDrive: {{error}}', { error }));
+													}
 												} else {
-													console.log('No file was selected from OneDrive');
+													console.log('No files were selected from OneDrive');
 												}
 											} catch (error) {
 												console.error('OneDrive Error:', error);
+												toast.error(
+													$i18n.t('Error accessing OneDrive: {{error}}', {
+														error: error.message
+													})
+												);
 											}
 										}}
 										{onUpload}
 										onClose={async () => {
 											await tick();
 
-											if (!$mobile) {
+											if (!$mobile && document.activeElement === document.body) {
 												const chatInput = document.getElementById(inputId);
 												chatInput?.focus();
 											}
@@ -2784,26 +2841,26 @@
 										<button
 											type="button"
 											id="input-menu-button"
-											class="bg-transparent hover:bg-gray-100/40 text-gray-700 dark:text-white dark:hover:bg-gray-800/40 rounded-full size-[1.875rem] flex justify-center items-center outline-hidden focus:outline-hidden shrink-0"
+											class="bg-transparent hover:bg-base-100/40 text-base-700 dark:text-base-0 dark:hover:bg-base-800/40 rounded-full size-[1.875rem] flex justify-center items-center outline-hidden focus:outline-hidden shrink-0"
 											aria-label={$i18n.t('More')}
 										>
 											<PlusAlt className="size-5" />
 										</button>
 
 										<svelte:fragment slot="terminal">
-											{#if showTerminalSelector && terminalControlsInMenu}
-												<TerminalMenu
-													{selectedTerminalId}
+											{#if showMachineMenuItem}
+												{#if inputMenuTab === ''}
+													<div class="h-px mx-1 my-1 bg-base-100 dark:bg-base-800"></div>
+												{/if}
+												<MachineMenu
+													{selectedMachineId}
 													modelId={selectedModels[0] ?? null}
 													inMenu
 													bind:tab={inputMenuTab}
 													{chatId}
-													bind:terminalContext
-													disabled={isActive || !terminalSelectionEnabled}
+													bind:machineContext
+													locked={isActive || !machineSelectionEnabled}
 												/>
-												{#if inputMenuTab === ''}
-													<div class="h-px mx-1 my-1 bg-gray-100 dark:bg-gray-800"></div>
-												{/if}
 											{/if}
 										</svelte:fragment>
 
@@ -2811,8 +2868,9 @@
 										<svelte:fragment slot="integrations">
 											{#if showContextTools || showWebSearchButton || showImageGenerationButton || showVideoGenerationButton || showCodeInterpreterButton || showToolsButton || showSkillsButton || (toggleFilters && toggleFilters.length > 0)}
 												<IntegrationsMenu
-													{selectedTerminalId}
-													{terminalSkills}
+													divider={!showMachineMenuItem}
+													{selectedMachineId}
+													{machineSkills}
 													bind:show={showInputMenu}
 													bind:tab={inputMenuTab}
 													selectedModels={selectedModelIds}
@@ -2821,6 +2879,7 @@
 													{showImageGenerationButton}
 													{showVideoGenerationButton}
 													{showCodeInterpreterButton}
+													{showSkillsButton}
 													bind:selectedToolIds
 													bind:selectedSkillIds
 													bind:selectedFilterIds
@@ -2859,10 +2918,51 @@
 
 									<div
 										aria-hidden="true"
-										class="flex self-center w-[0.0625rem] h-4 mx-1 bg-gray-200/50 dark:bg-gray-800/50 shrink-0"
+										class="flex self-center w-[0.0625rem] h-4 mx-1 bg-base-200/50 dark:bg-base-800/50 shrink-0"
 									></div>
 
-									<div class="ml-1 flex gap-1.5 shrink-0">
+									{#if hasChatVariables}
+										<Tooltip content={$i18n.t('Chat Variables')} placement="top">
+											<button
+												type="button"
+												id="chat-variables-button"
+												class="bg-transparent hover:bg-base-100 text-base-700 dark:text-base-0 dark:hover:bg-base-800 rounded-full size-[1.875rem] flex justify-center items-center outline-hidden focus:outline-hidden shrink-0"
+												aria-label={$i18n.t('Chat Variables')}
+												on:click={() => {
+													dispatch('chatVariables');
+												}}
+											>
+												<CodeBrackets className="size-4.5" strokeWidth="1.5" />
+											</button>
+										</Tooltip>
+									{/if}
+								</div>
+
+								<div
+									use:fitControlLabels
+									class="flex flex-1 items-center min-w-0 overflow-x-auto scrollbar-none"
+								>
+									{#if selectedModelIds.length === 1 && ($models ?? []).find((m) => m.id === selectedModelIds[0])?.has_user_valves && ($_user?.role === 'admin' || ($_user?.permissions?.chat?.valves ?? true))}
+										<div class="ms-1 flex gap-1.5 shrink-0">
+											<Tooltip content={$i18n.t('Valves')} placement="top">
+												<button
+													type="button"
+													id="model-valves-button"
+													aria-label={$i18n.t('Valves')}
+													class="bg-transparent hover:bg-base-100 text-base-700 dark:text-base-0 dark:hover:bg-base-800 rounded-full size-[1.875rem] flex justify-center items-center outline-hidden focus:outline-hidden"
+													on:click={() => {
+														selectedValvesType = 'function';
+														selectedValvesItemId = selectedModelIds[0]?.split('.')[0];
+														showValvesModal = true;
+													}}
+												>
+													<Knobs className="size-4" strokeWidth="1.5" />
+												</button>
+											</Tooltip>
+										</div>
+									{/if}
+
+									<div class="ms-1 flex gap-1.5 shrink-0">
 										{#if showInputSelections && (selectedToolIds ?? []).length > 0 && $visibleControls['chat.selected_tools']}
 											<Tooltip
 												content={$i18n.t('{{COUNT}} Available Tools', {
@@ -2870,7 +2970,7 @@
 												})}
 											>
 												<button
-													class="translate-y-[0.5px] px-1 flex gap-1 items-center text-gray-600 dark:text-gray-300 hover:text-gray-700 dark:hover:text-gray-200 rounded-lg self-center transition"
+													class="translate-y-[0.5px] px-1 flex gap-1 items-center text-base-600 dark:text-base-300 hover:text-base-700 dark:hover:text-base-200 rounded-lg self-center transition"
 													aria-label={$i18n.t('Available Tools')}
 													type="button"
 													on:click={() => {
@@ -2886,14 +2986,14 @@
 											</Tooltip>
 										{/if}
 
-										{#if showInputSelections && (selectedSkillIds ?? []).length > 0 && $visibleControls['chat.selected_skills']}
+										{#if showInputSelections && showSkillsButton && (selectedSkillIds ?? []).length > 0 && $visibleControls['chat.selected_skills']}
 											<Tooltip
 												content={$i18n.t('{{COUNT}} Available Skills', {
 													COUNT: (selectedSkillIds ?? []).length
 												})}
 											>
 												<button
-													class="translate-y-[0.5px] px-1 flex gap-1 items-center text-gray-600 dark:text-gray-300 hover:text-gray-700 dark:hover:text-gray-200 rounded-lg self-center transition"
+													class="translate-y-[0.5px] px-1 flex gap-1 items-center text-base-600 dark:text-base-300 hover:text-base-700 dark:hover:text-base-200 rounded-lg self-center transition"
 													aria-label={$i18n.t('Available Skills')}
 													type="button"
 													on:click={() => {
@@ -2941,7 +3041,7 @@
 															filterId
 														)
 															? 'text-sky-500 dark:text-sky-300 bg-sky-50 hover:bg-sky-100 dark:bg-sky-400/10 dark:hover:bg-sky-600/10 border border-sky-200/40 dark:border-sky-500/20'
-															: 'bg-transparent text-gray-600 dark:text-gray-300 hover:bg-gray-50 dark:hover:bg-gray-800 '} capitalize"
+															: 'bg-transparent text-base-600 dark:text-base-300 hover:bg-base-50 dark:hover:bg-base-800 '} capitalize"
 													>
 														{#if filter?.icon}
 															<div class="size-4 items-center flex justify-center">
@@ -2993,7 +3093,7 @@
 													class="group p-[0.375rem] flex gap-1.5 items-center text-sm rounded-full transition-colors duration-300 focus:outline-hidden max-w-full overflow-hidden {webSearchEnabled ||
 													($settings?.webSearch ?? false) === 'always'
 														? ' text-sky-500 dark:text-sky-300 bg-sky-50 hover:bg-sky-100 dark:bg-sky-400/10 dark:hover:bg-sky-600/10 border border-sky-200/40 dark:border-sky-500/20'
-														: 'bg-transparent text-gray-600 dark:text-gray-300 hover:bg-gray-50 dark:hover:bg-gray-800 '}"
+														: 'bg-transparent text-base-600 dark:text-base-300 hover:bg-base-50 dark:hover:bg-base-800 '}"
 												>
 													<GlobeAlt className="size-4" strokeWidth="1.75" />
 												</button>
@@ -3016,7 +3116,7 @@
 													type="button"
 													class="group p-[0.375rem] flex gap-1.5 items-center text-sm rounded-full transition-colors duration-300 focus:outline-hidden max-w-full overflow-hidden {imageGenerationEnabled
 														? ' text-sky-500 dark:text-sky-300 bg-sky-50 hover:bg-sky-100 dark:bg-sky-400/10 dark:hover:bg-sky-700/10 border border-sky-200/40 dark:border-sky-500/20'
-														: 'bg-transparent text-gray-600 dark:text-gray-300 hover:bg-gray-50 dark:hover:bg-gray-800 '}"
+														: 'bg-transparent text-base-600 dark:text-base-300 hover:bg-base-50 dark:hover:bg-base-800 '}"
 												>
 													<Photo className="size-4" strokeWidth="1.75" />
 												</button>
@@ -3037,7 +3137,7 @@
 													type="button"
 													class="group p-[0.375rem] flex gap-1.5 items-center text-sm rounded-full transition-colors duration-300 focus:outline-hidden max-w-full overflow-hidden {videoGenerationEnabled
 														? ' text-sky-500 dark:text-sky-300 bg-sky-50 hover:bg-sky-100 dark:bg-sky-400/10 dark:hover:bg-sky-700/10 border border-sky-200/40 dark:border-sky-500/20'
-														: 'bg-transparent text-gray-600 dark:text-gray-300 hover:bg-gray-50 dark:hover:bg-gray-800 '}"
+														: 'bg-transparent text-base-600 dark:text-base-300 hover:bg-base-50 dark:hover:bg-base-800 '}"
 												>
 													<VideoCamera className="size-4" strokeWidth="1.75" />
 												</button>
@@ -3056,7 +3156,7 @@
 													type="button"
 													class=" group p-[0.375rem] flex gap-1.5 items-center text-sm transition-colors duration-300 max-w-full overflow-hidden {codeInterpreterEnabled
 														? ' text-sky-500 dark:text-sky-300 bg-sky-50 hover:bg-sky-100 dark:bg-sky-400/10 dark:hover:bg-sky-700/10 border border-sky-200/40 dark:border-sky-500/20'
-														: 'bg-transparent text-gray-600 dark:text-gray-300 hover:bg-gray-50 dark:hover:bg-gray-800 '} {($settings?.highContrastMode ??
+														: 'bg-transparent text-base-600 dark:text-base-300 hover:bg-base-50 dark:hover:bg-base-800 '} {($settings?.highContrastMode ??
 													false)
 														? 'm-1'
 														: 'focus:outline-hidden rounded-full'}"
@@ -3067,15 +3167,15 @@
 										{/if}
 
 										<!-- Keep this instance mounted to measure the full labels even while the controls are in the menu. -->
-										{#if showTerminalSelector}
-											<div data-terminal-controls class="flex items-center gap-1.5 shrink-0">
-												<TerminalMenu
-													{selectedTerminalId}
+										{#if showMachineSelector}
+											<div data-machine-controls class="flex items-center gap-1.5 shrink-0">
+												<MachineMenu
+													{selectedMachineId}
 													modelId={selectedModels[0] ?? null}
-													bind:show={showTerminalMenu}
+													bind:show={showMachineMenu}
 													{chatId}
-													bind:terminalContext
-													disabled={isActive || !terminalSelectionEnabled}
+													bind:machineContext
+													locked={isActive || !machineSelectionEnabled}
 												/>
 											</div>
 										{/if}
@@ -3088,7 +3188,7 @@
 														oauthRedirectHandler(pendingTool, chatInputDraft);
 													}}
 													type="button"
-													class="flex h-[1.875rem] min-w-0 max-w-full translate-y-[0.0625rem] items-center self-center gap-1 bg-transparent px-1 text-[0.8125rem] leading-none text-gray-600 transition-colors duration-150 hover:text-gray-900 focus-visible:outline focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-gray-400 dark:text-gray-300 dark:hover:text-gray-100 dark:focus-visible:outline-gray-500"
+													class="flex h-[1.875rem] min-w-0 max-w-full translate-y-[0.0625rem] items-center self-center gap-1 bg-transparent px-1 text-[0.8125rem] leading-none text-base-600 transition-colors duration-150 hover:text-base-900 focus-visible:outline focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-base-400 dark:text-base-300 dark:hover:text-base-100 dark:focus-visible:outline-base-500"
 												>
 													<span class="truncate">{pendingTool.name}</span>
 													<ArrowUpLeft className="size-3 shrink-0 rotate-90" strokeWidth="1.5" />
@@ -3098,34 +3198,21 @@
 									</div>
 								</div>
 
-								<div class="self-end flex space-x-1 mr-1 min-w-0 gap-[0.03125rem]">
-									{#if hasChatVariables}
-										<Tooltip content={$i18n.t('Chat Variables')} placement="top">
-											<button
-												type="button"
-												id="chat-variables-button"
-												class="flex size-[1.875rem] shrink-0 items-center justify-center rounded-full bg-transparent text-gray-500 transition-colors hover:text-gray-800 focus:outline-hidden dark:text-gray-400 dark:hover:text-gray-100"
-												aria-label={$i18n.t('Chat Variables')}
-												on:click={() => {
-													dispatch('chatVariables');
-												}}
-											>
-												<Knobs className="size-4" strokeWidth="1.5" />
-											</button>
-										</Tooltip>
+								<div class="self-end flex space-x-1 me-1 min-w-0 gap-[0.03125rem]">
+									{#if $models !== null}
+										<div class="flex min-w-0 max-w-[10rem] items-center sm:max-w-[13rem]">
+											<ModelSelector
+												bind:this={modelSelector}
+												multipleEnabled={multipleModels}
+												bind:selectedModels
+												{onModelSelect}
+												showSetDefault={!history?.currentId}
+												placement="auto"
+												align="end"
+												triggerClassName="items-center gap-1.5 rounded-lg ps-2 pe-1.5 py-1 text-[0.8125rem] font-normal text-base-600 transition-colors duration-100 hover:bg-base-50/40 hover:text-base-700 dark:text-base-300 dark:hover:bg-base-800/40 dark:hover:text-base-200"
+											/>
+										</div>
 									{/if}
-									<div class="flex min-w-0 max-w-[10rem] items-center sm:max-w-[13rem]">
-										<ModelSelector
-											bind:this={modelSelector}
-											multipleEnabled={multipleModels}
-											bind:selectedModels
-											{onModelSelect}
-											showSetDefault={!history?.currentId}
-											placement="auto"
-											align="end"
-											triggerClassName="items-center gap-1.5 rounded-lg pl-2 pr-1.5 py-1 text-[0.8125rem] font-normal text-gray-600 transition-colors duration-100 hover:bg-gray-50/40 hover:text-gray-700 dark:text-gray-300 dark:hover:bg-gray-800/40 dark:hover:text-gray-200"
-										/>
-									</div>
 									<ModelControls
 										selectedModels={selectedModelIds}
 										bind:chatFiles
@@ -3157,7 +3244,7 @@
 											<Tooltip content={$i18n.t('Stop')}>
 												<button
 													aria-label={$i18n.t('Stop')}
-													class="bg-white hover:bg-gray-100 text-gray-800 dark:bg-gray-700 dark:text-white dark:hover:bg-gray-800 transition rounded-full p-[0.3125rem]"
+													class="bg-base-0 hover:bg-base-100 text-base-800 dark:bg-base-700 dark:text-base-0 dark:hover:bg-base-800 transition rounded-full p-[0.3125rem]"
 													on:click={() => {
 														stopResponse();
 													}}
@@ -3186,7 +3273,7 @@
 														id={inputId === 'chat-input'
 															? 'voice-input-button'
 															: `${inputId}-voice-input-button`}
-														class=" text-gray-600 dark:text-gray-300 hover:text-gray-700 dark:hover:text-gray-200 transition rounded-full p-1.5 self-center mr-0.5"
+														class=" text-base-600 dark:text-base-300 hover:text-base-700 dark:hover:text-base-200 transition rounded-full p-1.5 self-center me-0.5"
 														type="button"
 														on:click={async () => {
 															try {
@@ -3229,7 +3316,7 @@
 													content={callActive ? $i18n.t('Call in progress') : $i18n.t('Voice mode')}
 												>
 													<button
-														class=" bg-black text-white hover:bg-gray-900 dark:bg-white dark:text-black dark:hover:bg-gray-100 transition rounded-full p-[0.3125rem] self-center"
+														class=" bg-base-1000 text-base-0 hover:bg-base-900 dark:bg-base-0 dark:text-base-1000 dark:hover:bg-base-100 transition rounded-full p-[0.3125rem] self-center"
 														class:call-active={callActive}
 														type="button"
 														on:click={async () => {
@@ -3311,8 +3398,8 @@
 															: `${inputId}-send-message-button`}
 														aria-label={$i18n.t('Send message')}
 														class="{!(prompt === '' && files.length === 0)
-															? 'bg-black text-white hover:bg-gray-900 dark:bg-white dark:text-black dark:hover:bg-gray-100 '
-															: 'text-white bg-gray-200 dark:text-gray-900 dark:bg-gray-700 disabled'} transition rounded-full p-[0.3125rem] self-center"
+															? 'bg-base-1000 text-base-0 hover:bg-base-900 dark:bg-base-0 dark:text-base-1000 dark:hover:bg-base-100 '
+															: 'text-base-0 bg-base-200 dark:text-base-900 dark:bg-base-700 disabled'} transition rounded-full p-[0.3125rem] self-center"
 														type="submit"
 														disabled={prompt === '' && files.length === 0}
 													>
@@ -3338,7 +3425,7 @@
 						</div>
 
 						{#if $config?.license_metadata?.input_footer}
-							<div class=" text-xs text-gray-500 text-center line-clamp-1 marked">
+							<div class=" text-xs text-base-500 text-center line-clamp-1 marked">
 								{@html DOMPurify.sanitize(marked($config?.license_metadata?.input_footer))}
 							</div>
 						{:else}

@@ -30,7 +30,8 @@ def runtime(monkeypatch):
         'utils/misc.py',
         {'get_message_list', 'get_content_from_message', 'strip_empty_content_blocks', 'merge_system_messages'},
     )
-    load_functions(ns, 'utils/terminals.py', {'add_terminal_agents_md'})
+    load_functions(ns, 'utils/machines/__init__.py', {'add_machine_agents_md'})
+    ns['add_terminal_agents_md'] = ns['add_machine_agents_md']
     load_functions(
         ns, 'utils/misc.py', {'convert_output_to_messages', 'reconcile_tool_pairs', 'get_paired_tool_call_ids'}
     )

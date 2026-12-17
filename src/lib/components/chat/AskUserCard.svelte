@@ -105,19 +105,31 @@
 				{#key question.id}
 					<div class="space-y-2">
 						<div>
-							<div class="flex items-center justify-between gap-3">
-								<div class="text-sm font-medium text-gray-900 dark:text-gray-100">
+							<div
+								dir={$settings?.chatDirection === 'RTL'
+									? 'rtl'
+									: $settings?.chatDirection === 'LTR'
+										? 'ltr'
+										: 'auto'}
+								class="flex items-center justify-between gap-3"
+							>
+								<div class="text-sm font-medium text-base-900 dark:text-base-100">
 									{question.header}
 								</div>
 								{#if questions.length > 1}
-									<div
-										class="shrink-0 text-right text-[0.6875rem] text-gray-500 dark:text-gray-400"
-									>
+									<div class="shrink-0 text-end text-[0.6875rem] text-base-500 dark:text-base-400">
 										{questionIndex + 1}/{questions.length}
 									</div>
 								{/if}
 							</div>
-							<div class="mt-0.5 text-xs leading-relaxed text-gray-600 dark:text-gray-300">
+							<div
+								dir={$settings?.chatDirection === 'RTL'
+									? 'rtl'
+									: $settings?.chatDirection === 'LTR'
+										? 'ltr'
+										: 'auto'}
+								class="mt-0.5 text-xs leading-relaxed text-base-600 dark:text-base-300"
+							>
 								{question.question}
 							</div>
 						</div>
@@ -153,7 +165,7 @@
 										{/if}
 										{#if optionIndex === 0}
 											<span
-												class="shrink-0 rounded-full bg-gray-200/70 px-1.5 py-0.5 text-[0.625rem] text-gray-500 dark:bg-white/[0.08] dark:text-gray-400"
+												class="shrink-0 rounded-full bg-base-200/70 px-1.5 py-0.5 text-[0.625rem] text-base-500 dark:bg-base-0/[0.08] dark:text-base-400"
 											>
 												{$i18n.t('Recommended')}
 											</span>
@@ -187,14 +199,14 @@
 				<div class="flex items-center gap-1.5">
 					<button
 						type="button"
-						class="flex h-7 shrink-0 items-center justify-center gap-1.5 rounded-lg px-2.5 text-xs font-normal transition disabled:opacity-60 text-gray-500 hover:text-gray-800 dark:text-gray-400 dark:hover:text-gray-100"
+						class="flex h-7 shrink-0 items-center justify-center gap-1.5 rounded-lg px-2.5 text-xs font-normal transition disabled:opacity-60 text-base-500 hover:text-base-800 dark:text-base-400 dark:hover:text-base-100"
 						on:click={cancel}
 					>
 						{$i18n.t('Cancel')}
 					</button>
 					<button
 						type="button"
-						class="flex h-7 shrink-0 items-center justify-center gap-1.5 rounded-lg px-2.5 text-xs font-normal transition disabled:opacity-60 text-gray-500 hover:text-gray-800 dark:text-gray-400 dark:hover:text-gray-100"
+						class="flex h-7 shrink-0 items-center justify-center gap-1.5 rounded-lg px-2.5 text-xs font-normal transition disabled:opacity-60 text-base-500 hover:text-base-800 dark:text-base-400 dark:hover:text-base-100"
 						disabled={questionIndex === 0}
 						on:click={() => (questionIndex -= 1)}
 					>

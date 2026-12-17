@@ -47,6 +47,15 @@
 			{/if}
 		</span>
 	</div>
+	{#if usage?.breakdown}
+		<div
+			class="mt-1 flex flex-wrap gap-x-2 gap-y-0.5 text-[0.625rem] text-base-500 dark:text-base-400"
+		>
+			{#each [{ title: $i18n.t('System prompt'), tokens: usage.breakdown.system }, { title: $i18n.t('Tools'), tokens: usage.breakdown.tools }, { title: $i18n.t('Summary'), tokens: usage.breakdown.summary }, { title: $i18n.t('Conversation'), tokens: usage.breakdown.conversation }] as part}
+				{#if Number.isFinite(part.tokens)}<span>{part.title} {formatTokens(part.tokens)}</span>{/if}
+			{/each}
+		</div>
+	{/if}
 	{#if usage?.source}
 		<div class="mt-1 text-[0.625rem] text-gray-500 dark:text-gray-400" title={usage.source}>
 			{usage.source.includes('tiktoken')

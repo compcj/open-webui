@@ -28,9 +28,9 @@ const createChat = (initial: any, { id = 'shared', temporary = false, active = f
 		const $temporaryChat = temporary;
 		const selectedModelIds = ['chat-model'];
 		const chat = { user_id: 'owner' };
-		const generating = active, taskIds = [];
+		const generating = active, runIds = [];
 		const autoScrollToBottom = () => {};
-		let history = initial;
+		let history = initial;const messageStreams = {};
 		${declarations}
 		return { add: addVoiceMessage, save: saveVoice, merge: mergeChatMessages, history: () => history, navigate: (id, next) => { $chatId = id; history = next; } };
 	`;

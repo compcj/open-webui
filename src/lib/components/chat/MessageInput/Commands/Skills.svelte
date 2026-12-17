@@ -5,12 +5,8 @@
 	import { getContext, onDestroy } from 'svelte';
 	import type { Readable, Writable } from 'svelte/store';
 	import { getSkillItems } from '$lib/apis/skills';
-	import {
-		listTerminalSkills,
-		resolveTerminalTarget,
-		type TerminalSkill
-	} from '$lib/apis/terminal';
-	import { settings, terminalServers } from '$lib/stores';
+	import { listMachineSkills, resolveMachineTarget, type MachineSkill } from '$lib/apis/machines';
+	import { settings, machines } from '$lib/stores';
 	import Tooltip from '$lib/components/common/Tooltip.svelte';
 	import Cube from '$lib/components/icons/Cube.svelte';
 	import { getChatContext } from '$lib/components/chat/context';
@@ -21,8 +17,8 @@
 	const i18n: any = getContext('i18n');
 
 	export let query = '';
-	export let selectedTerminalId: Readable<string | null>;
-	export let terminalSkills: Writable<any[]>;
+	export let selectedMachineId: Readable<string | null>;
+	export let machineSkills: Writable<any[]>;
 	export let onSelect = (e) => {};
 
 	let selectedIdx = 0;
@@ -42,36 +38,36 @@
 	});
 
 	let itemRequestId = 0;
-	let previousTerminalId: string | null = $selectedTerminalId;
-	$: if ($selectedTerminalId !== previousTerminalId) {
-		previousTerminalId = $selectedTerminalId;
+	let previousMachineId: string | null = $selectedMachineId;
+	$: if ($selectedMachineId !== previousMachineId) {
+		previousMachineId = $selectedMachineId;
 		itemRequestId += 1;
 		filteredItems = [];
 		getItems();
 	}
 	const getItems = async () => {
 		const requestId = ++itemRequestId;
-		const terminalId = $selectedTerminalId;
-		const [res, terminalItems] = await Promise.all([
+		const machineId = $selectedMachineId;
+		const [res, machineItems] = await Promise.all([
 			getSkillItems(localStorage.token, query).catch(() => null),
-			getTerminalItems(query)
+			getMachineItems(query)
 		]);
-		if (requestId !== itemRequestId || terminalId !== $selectedTerminalId) return;
-		filteredItems = [...(res?.items ?? []), ...terminalItems];
+		if (requestId !== itemRequestId || machineId !== $selectedMachineId) return;
+		filteredItems = [...(res?.items ?? []), ...machineItems];
 	};
 
-	const loadTerminalSkillItems = createSkillDiscoveryLoader<TerminalSkill>(
-		() => JSON.stringify([$selectedTerminalId, $chatId, modelId, localStorage.token]),
-		(items) => terminalSkills.set(items)
+	const loadMachineSkillItems = createSkillDiscoveryLoader<MachineSkill>(
+		() => JSON.stringify([$selectedMachineId, $chatId, modelId, localStorage.token]),
+		(items) => machineSkills.set(items)
 	);
-	const getTerminalItems = async (query = ''): Promise<TerminalSkill[]> => {
-		const target = resolveTerminalTarget(
-			$selectedTerminalId,
-			$terminalServers ?? [],
+	const getMachineItems = async (query = ''): Promise<MachineSkill[]> => {
+		const target = resolveMachineTarget(
+			$selectedMachineId,
+			$machines ?? [],
 			temporaryContext?.terminalCredential(localStorage.token, $chatId) ?? localStorage.token,
 			{ chatId: $chatId || null, modelId: modelId }
 		);
-		const items = await loadTerminalSkillItems(() => listTerminalSkills(target).catch(() => []));
+		const items = await loadMachineSkillItems(() => listMachineSkills(target).catch(() => []));
 		const q = query.trim().toLowerCase();
 		return q
 			? items.filter((skill) => `${skill.name} ${skill.description}`.toLowerCase().includes(q))
@@ -111,7 +107,7 @@
 			resolveLocalizedResource(skill, $i18n.language, 'description')
 		);
 
-		return `<div class="max-w-80 whitespace-normal text-left leading-snug">
+		return `<div class="max-w-80 whitespace-normal text-start leading-snug">
 			<span class="break-words font-normal">${name}</span>${description ? `: <span class="break-words opacity-80">${description}</span>` : ''}
 		</div>`;
 	};
@@ -130,7 +126,7 @@
 			tippyOptions={{ maxWidth: '20rem' }}
 		>
 			<button
-				class="flex h-6 w-full items-center rounded-xl px-2 text-left text-[0.8125rem] transition-colors duration-75 hover:bg-gray-50/40 dark:hover:bg-gray-800/40 {skillIdx ===
+				class="flex h-6 w-full items-center rounded-xl px-2 text-start text-[0.8125rem] transition-colors duration-75 hover:bg-base-50/40 dark:hover:bg-base-800/40 {skillIdx ===
 				selectedIdx
 					? 'app-interactive-active selected-command-option-button'
 					: ''}"
@@ -152,7 +148,7 @@
 						{resolveLocalizedResource(skill, $i18n.language)}
 					</div>
 					<div class="app-muted max-w-24 shrink-0 truncate text-[0.625rem]">
-						{skill.source === 'terminal' ? $i18n.t('Terminal') : skill.id}
+						{skill.source === 'machine' ? $i18n.t('Machine') : skill.id}
 					</div>
 				</div>
 			</button>

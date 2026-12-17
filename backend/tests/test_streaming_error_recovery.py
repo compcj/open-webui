@@ -102,9 +102,9 @@ def runtime():
         'background_tasks_handler': AsyncMock(),
         'execute_tool_call': AsyncMock(return_value=({}, 'Tool result', {}, 'builtin', False)),
         'stage_ask_user_tool_calls': lambda *args: (False, None),
-        'build_terminal_file_tool_result': lambda *args: None,
+        'build_machine_file_tool_result': lambda *args: None,
         'process_tool_result': AsyncMock(return_value=('Tool result', [], [])),
-        'terminal_event_handler': AsyncMock(),
+        'machine_event_handler': AsyncMock(),
         'attach_tool_citations': AsyncMock(),
         'build_tool_result_parts': build_tool_result_parts,
         'INCOMPLETE_CALL_ERROR': INCOMPLETE_CALL_ERROR,
@@ -335,7 +335,7 @@ async def test_cancelled_tool_followup_preserves_cancellation(runtime):
         await runtime.run([tool_call_chunk()], follow_up=[chat_chunk('Partial'), asyncio.CancelledError()])
     assert runtime.saved.get('error') is None
     assert runtime.saved['done'] is True
-    assert any(event['type'] == 'chat:tasks:cancel' for event in runtime.events)
+    assert any(event['type'] == 'chat:runs:cancel' for event in runtime.events)
     runtime.ns['execute_tool_call'].assert_awaited_once()
 
 

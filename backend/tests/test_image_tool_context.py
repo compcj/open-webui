@@ -105,10 +105,10 @@ def runtime():
         node
         for node in ast.walk(tree)
         if isinstance(node, ast.For)
-        and isinstance(node.iter, ast.IfExp)
-        and isinstance(node.iter.body, ast.Call)
-        and isinstance(node.iter.body.func, ast.Name)
-        and node.iter.body.func.id == 'full_output'
+        and isinstance(node.iter, ast.Subscript)
+        and isinstance(node.iter.value, ast.Call)
+        and isinstance(node.iter.value.func, ast.Name)
+        and node.iter.value.func.id == 'full_output'
     )
     followup = next(
         node
@@ -187,7 +187,7 @@ def test_builtin_persists_and_displays_the_attachment_once_while_returning_visua
     ns.update(
         image_generations=AsyncMock(return_value=[image]),
         image_edits=AsyncMock(return_value=[image]),
-        upload_files_to_terminal=AsyncMock(),
+        upload_files_to_machine=AsyncMock(),
         CreateImageForm=SimpleNamespace,
         EditImageForm=SimpleNamespace,
         is_saved_chat_id=lambda value: value == 'chat-1',
@@ -310,7 +310,7 @@ def test_generated_image_history_keeps_later_attachments_on_their_user_turns(run
 
 
 @pytest.mark.parametrize('stateful', [False, True])
-@pytest.mark.parametrize('vision', [False, True])
+@pytest.mark.parametrize('vision', [False, True, None])
 def test_real_native_followup_dispatch_sends_pixels_only_to_vision_models(runtime, stateful, vision):
     output = result_output(runtime)
     capture = AsyncMock()
@@ -319,7 +319,7 @@ def test_real_native_followup_dispatch_sends_pixels_only_to_vision_models(runtim
         output=output,
         form_data={'messages': [{'role': 'user', 'content': 'Draw a tree'}]},
         model_id='model',
-        model={'info': {'meta': {'capabilities': {'vision': vision}}}},
+        model={'info': {'meta': {'capabilities': None if vision is None else {'vision': vision}}}},
         metadata={},
         ENABLE_RESPONSES_API_STATEFUL=stateful,
         last_response_id='previous',
@@ -334,7 +334,7 @@ def test_real_native_followup_dispatch_sends_pixels_only_to_vision_models(runtim
     payload = capture.await_args.args[1]
     parts = [part for msg in payload['messages'] if isinstance(msg.get('content'), list) for part in msg['content']]
     visual = [part for part in parts if part.get('type') in {'image_url', 'input_image'}]
-    if vision:
+    if vision is not False:
         expected = (
             {'type': 'input_image', 'image_url': IMAGE_DATA}
             if stateful
@@ -366,7 +366,7 @@ def test_nonvision_models_keep_tool_text_and_history_but_receive_no_images(runti
 def test_frontend_keeps_small_image_refs_for_temporary_chat_replay_but_omits_data_uris(runtime):
     output = result_output(runtime)
     output[-1]['output'].append({'type': 'input_image', 'image_url': IMAGE_DATA})
-    ns = {'full_output': lambda: output, 'frontend_output': [], 'snapshot': False, 'output_start': 0}
+    ns = {'full_output': lambda: output, 'frontend_output': [], 'snapshot': False, 'start': 0}
     exec(compile(ast.Module(body=[runtime.frontend_loop], type_ignores=[]), 'frontend_output', 'exec'), ns)
     parts = ns['frontend_output'][-1]['output']
     assert {'type': 'input_image', 'image_url': IMAGE_URL} in parts
@@ -523,7 +523,7 @@ def test_tool_image_storage_supports_owned_temporary_files_without_chat_link(run
     expected_metadata = metadata if chat_id == 'chat-1' else {'session_id': 's'}
     store.assert_awaited_once_with(request, IMAGE_DATA, expected_metadata, user)
     output = result_output(runtime, tool_name='other_tool', tool_result=IMAGE_DATA)
-    ns.update(full_output=lambda: output, frontend_output=[], snapshot=False, output_start=0)
+    ns.update(full_output=lambda: output, frontend_output=[], snapshot=False, start=0)
     exec(compile(ast.Module(body=[runtime.frontend_loop], type_ignores=[]), 'frontend_output', 'exec'), ns)
     assert {'type': 'input_image', 'image_url': IMAGE_URL} in ns['frontend_output'][-1]['output']
 

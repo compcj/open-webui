@@ -96,7 +96,26 @@ def tool_permission_fingerprint(call, tool, params, metadata):
                 'type': tool.get('type'),
                 'spec': tool.get('spec'),
                 'arguments': params,
-                'terminal_id': metadata.get('terminal_id'),
+                'machine_id': metadata.get('machine_id') or metadata.get('terminal_id'),
+                **(
+                    {
+                        'program_tools': [
+                            [
+                                name,
+                                entry.get('tool_id'),
+                                entry.get('type'),
+                                entry.get('execution_schema') or entry.get('spec'),
+                                (entry.get('server') or {}).get('url'),
+                            ]
+                            for name, entry in sorted(metadata.get('tools', {}).items())
+                            if name not in ('run_program', 'ask_user')
+                            and 'callable' in entry
+                            and not entry.get('direct')
+                        ],
+                    }
+                    if tool.get('tool_id') == 'builtin:run_program'
+                    else {}
+                ),
                 'server_url': (tool.get('server') or {}).get('url'),
             },
             sort_keys=True,
@@ -172,7 +191,7 @@ async def review_with_decisions(form_data, metadata, call, tool, params):
             'recent_user_messages': recent,
             'tool': {**tool.get('spec', {}), 'name': call.get('name')},
             'arguments': params,
-            'execution_context': {'tool_type': tool.get('type'), 'terminal_id': metadata.get('terminal_id')},
+            'execution_context': {'tool_type': tool.get('type'), 'machine_id': metadata.get('machine_id')},
         },
         sort_keys=True,
         ensure_ascii=False,

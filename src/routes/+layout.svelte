@@ -8,13 +8,9 @@
 	} from '$lib/utils/audio';
 	import CommentsHost from '$lib/components/comments/CommentsHost.svelte';
 	import { io } from 'socket.io-client';
-	import { spring } from 'svelte/motion';
 	import { createPyodideWorker } from '$lib/pyodide/createPyodideWorker';
-	import { Toaster, toast } from 'svelte-sonner';
-
-	let loadingProgress = spring(0, {
-		stiffness: 0.05
-	});
+	import { toast } from 'svelte-sonner';
+	import Toaster from '$lib/components/common/Toaster.svelte';
 
 	import { onMount, tick, setContext, onDestroy } from 'svelte';
 	import {
@@ -28,7 +24,7 @@
 		WEBUI_DEPLOYMENT_ID,
 		mobile,
 		socket,
-		socketConnected,
+		socketLost,
 		chatId,
 		tags,
 		temporaryChat,
@@ -40,13 +36,14 @@
 		channels,
 		channelId,
 		channelRequestQueues,
-		terminalServers,
+		machines,
 		toolServers,
 		showFileNavDir,
 		pyodideWorker,
 		desktopEvent
 	} from '$lib/stores';
 	import { refreshChatList, setChatTitle } from '$lib/stores/chatList';
+	import { cachedChats, pendingChatRequest } from '$lib/stores/chatCache';
 	import { clearFolderStates } from '$lib/stores/folderStates';
 	import { getFileBlobById, getFileContentById } from '$lib/apis/files';
 	import { goto } from '$app/navigation';
@@ -62,7 +59,7 @@
 
 	import { executeToolServer, getBackendConfig, getModels, getVersion } from '$lib/apis';
 	import { chatCompletion } from '$lib/apis/openai';
-	import { resolveTerminalConnection, terminalRequest } from '$lib/apis/terminal';
+	import { resolveMachineConnection, machineRequest } from '$lib/apis/machines';
 	import { getSessionUser, updateUserTimezone, userSignOut } from '$lib/apis/auths';
 	import { getAllTags } from '$lib/apis/chats';
 	import { isTemporaryChatId } from '$lib/utils/chatId';
@@ -70,8 +67,8 @@
 	import {
 		addOpenAIConnection,
 		removeOpenAIConnection,
-		addTerminalConnection,
-		removeTerminalConnection
+		addMachineConnection,
+		removeMachineConnection
 	} from '$lib/utils/connections';
 
 	import { COMMUNITY_ORIGINS, WEBUI_API_BASE_URL, WEBUI_BASE_URL } from '$lib/constants';
@@ -110,6 +107,14 @@
 		}
 	});
 
+	// a lazily loaded chunk from the old build is gone after an update (https://vite.dev/guide/build#load-error-handling)
+	window.addEventListener('vite:preloadError', async () => {
+		if (!mfaManagement && (await updated.check())) {
+			await unregisterServiceWorkers();
+			location.reload();
+		}
+	});
+
 	setContext('i18n', i18n);
 	/** @type {import('$lib/components/auth/MfaManagement.svelte').MfaManagementFlow | null} */
 	let mfaManagement = null;
@@ -118,6 +123,20 @@
 		/** @param {import('$lib/components/auth/MfaManagement.svelte').MfaManagementFlow} flow */
 		(flow) => {
 			mfaManagement = flow;
+		}
+	);
+
+	/** @type {{ token: string, request: Promise<any> } | null} */
+	let userSettingsRequest = null;
+	// Used once, so a later app load gets fresh settings
+	setContext(
+		'getUserSettings',
+		/** @param {string} token */
+		(token) => {
+			const request =
+				userSettingsRequest?.token === token ? userSettingsRequest.request : getUserSettings(token);
+			userSettingsRequest = null;
+			return request;
 		}
 	);
 
@@ -209,9 +228,8 @@
 
 		_socket.on('connect_error', (err) => {
 			console.log('connect_error', err);
+			socketLost.set(true);
 		});
-
-		let hasConnectedOnce = false;
 
 		_socket.on('connect', async () => {
 			console.log('connected', _socket.id);
@@ -219,16 +237,13 @@
 			// Cancel any pending disconnect toast if we reconnected quickly
 			clearDisconnectToastTimer();
 
-			if (hasConnectedOnce) {
-				socketConnected.set(true);
-				// Only show "Reconnected" if the user actually saw the disconnect warning
-				if (disconnectWarningShown) {
-					toast.success($i18n.t('Reconnected'));
-				}
+			socketLost.set(false);
+			// Only show "Reconnected" if the user actually saw the disconnect warning
+			if (disconnectWarningShown) {
+				toast.success($i18n.t('Reconnected'));
 			}
 			disconnectWarningShown = false;
 			disconnectReason = null;
-			hasConnectedOnce = true;
 
 			const res = await getVersion(localStorage.token);
 
@@ -247,6 +262,7 @@
 				}
 			}
 
+			clearInterval(heartbeatInterval);
 			heartbeatInterval = setInterval(
 				() => {
 					if (_socket.connected) {
@@ -286,7 +302,7 @@
 
 		_socket.on('disconnect', (reason, details) => {
 			console.log(`Socket ${_socket.id} disconnected due to ${reason}`);
-			socketConnected.set(false);
+			socketLost.set(true);
 			disconnectReason = reason;
 			disconnectWarningShown = false;
 
@@ -496,7 +512,7 @@
 
 		let toolServerData =
 			$toolServers?.find((server) => server.url === serverUrl) ??
-			$terminalServers?.find((server) => server.url === serverUrl);
+			$machines?.find((server) => server.url === serverUrl);
 
 		let token = null;
 		if (toolServer) {
@@ -508,10 +524,11 @@
 		return { toolServer, toolServerData, token };
 	};
 
-	const isDirectTerminalServer = (serverUrl) =>
+	/** @param {string | null | undefined} serverUrl */
+	const isDirectMachineServer = (serverUrl) =>
 		!!serverUrl &&
 		(($settings?.terminalServers ?? []).some((server) => server.url === serverUrl) ||
-			($terminalServers ?? []).some((server) => !server.id && server.url === serverUrl));
+			($machines ?? []).some((server) => !server.id && server.url === serverUrl));
 
 	const terminalFileResult = (result, params, serverUrl, chatId) => {
 		const path = result?.path ?? params?.path;
@@ -555,7 +572,7 @@
 			data?.params?.path &&
 			data?.params?.inline === undefined &&
 			$settings?.terminalFileDisplay === 'inline' &&
-			isDirectTerminalServer(data.server?.url);
+			isDirectMachineServer(data.server?.url);
 		const params = defaultInline ? { ...data.params, inline: true } : data?.params;
 		const serverParams = data?.name === 'display_file' && params ? { ...params } : params;
 		if (serverParams && data?.name === 'display_file') {
@@ -590,7 +607,7 @@
 				if (result?.exists !== false) {
 					displayTerminalFile({
 						chatId: displayChatId,
-						terminalId: toolServer.url,
+						machineId: toolServer.url,
 						path: result?.path ?? params.path,
 						page: params.page
 					});
@@ -616,7 +633,13 @@
 		if (window.tether) return;
 		if (typeof Notification === 'undefined' || Notification.permission !== 'granted') return;
 		if (!userId) return;
-		const notification = new Notification(title, options);
+		let notification;
+		try {
+			notification = new Notification(title, options);
+		} catch {
+			// Chrome on Android throws here; it only allows notifications from a service worker.
+			return;
+		}
 		notification.onclick = async () => {
 			notification.close();
 			if ($user?.id !== userId) return;
@@ -667,18 +690,6 @@
 		const isTemporaryChat = isTemporaryChatId(event.chat_id);
 		if (isTemporaryChat && event.chat_id !== $chatId && !$openEmbeddedChatIds.has(event.chat_id)) {
 			return;
-		}
-
-		let isInBackground = document.visibilityState !== 'visible';
-		if (window.tether?.isFocused) {
-			isInBackground = !(await window.tether.isFocused().catch(() => false));
-		} else if (window.electronAPI) {
-			const res = await window.electronAPI.send({
-				type: 'window:isFocused'
-			});
-			if (res) {
-				isInBackground = !res.isFocused;
-			}
 		}
 
 		await tick();
@@ -740,8 +751,8 @@
 			} else if (type === 'request:terminal') {
 				try {
 					if (!$config?.features?.enable_tool_servers) throw new Error('Tool servers are disabled');
-					const connection = resolveTerminalConnection(
-						data.terminal_id,
+					const connection = resolveMachineConnection(
+						data.machine_id ?? data.terminal_id,
 						[],
 						$config?.features?.enable_direct_integrations ? ($settings?.terminalServers ?? []) : [],
 						localStorage.token
@@ -754,7 +765,7 @@
 						body.append('file', blob, data.file.name);
 						options = { method: 'POST', body };
 					}
-					const result = await terminalRequest(connection, event.chat_id, data.path, options);
+					const result = await machineRequest(connection, event.chat_id, data.path, options);
 					cb?.({ data: result });
 				} catch (error) {
 					cb?.({ error: `${error}` });
@@ -855,16 +866,39 @@
 			}
 		}
 
+		// Only these events act below. Stream chunks return here, before the
+		// focus check and checkVisibility(), which forces a style recalculation.
+		if (
+			event?.internal ||
+			!((type === 'chat:completion' && data?.done) || type === 'chat:title' || type === 'chat:tags')
+		) {
+			return;
+		}
+
+		let isInBackground = document.visibilityState !== 'visible';
+		if (window.tether?.isFocused) {
+			isInBackground = !(await window.tether.isFocused().catch(() => false));
+		} else if (window.electronAPI) {
+			const res = await window.electronAPI.send({
+				type: 'window:isFocused'
+			});
+			if (typeof res?.isFocused === 'boolean') {
+				isInBackground = !res.isFocused;
+			}
+		}
+
+		await tick();
 		const isVisible = !!document
 			.querySelector(`[data-chat-id="${CSS.escape(event.chat_id)}"]`)
 			?.checkVisibility();
-		if (!event?.internal && ((!isVisible && !$temporaryChat) || isInBackground)) {
+		if ((!isVisible && !$temporaryChat) || isInBackground) {
 			if (type === 'chat:completion') {
-				const { done, content, output, title } = data;
+				const { done, content, output, title, has_upcoming_reply } = data;
 				const displayTitle = title || $i18n.t('New Chat');
 				const contentPreview = cleanText(removeAllDetails(getOutputText(output) || content || ''));
 
-				if (done) {
+				// Another reply follows, e.g. once a sub-agent reports back.
+				if (done && !has_upcoming_reply) {
 					if (
 						($settings?.notificationSound ?? true) &&
 						($settings?.notificationSoundAlways ?? false) &&
@@ -923,7 +957,7 @@
 			);
 			return;
 		}
-		if (event.data?.type === 'typing') {
+		if (event.data?.type === 'typing' || event.data?.type === 'message:response:completion') {
 			return;
 		}
 
@@ -955,7 +989,7 @@
 			const res = await window.electronAPI.send({
 				type: 'window:isFocused'
 			});
-			if (res) {
+			if (typeof res?.isFocused === 'boolean') {
 				isInBackground = !res.isFocused;
 			}
 		}
@@ -1178,13 +1212,13 @@
 		try {
 			if (event.type === 'connections:terminal') {
 				if (event.data.action === 'add') {
-					await addTerminalConnection(token, {
+					await addMachineConnection(token, {
 						url: event.data.url,
 						key: event.data.key,
 						name: 'Local Open Terminal'
 					});
 				} else if (event.data.action === 'remove') {
-					await removeTerminalConnection(token, event.data.url);
+					await removeMachineConnection(token, event.data.url);
 				}
 			} else if (event.type === 'connections:openai') {
 				if (event.data.action === 'add') {
@@ -1210,6 +1244,13 @@
 		if (event.data === 'export:stats' || event.data?.type === 'export:stats') {
 			syncStatsEventData = event.data;
 			showSyncStatsModal = true;
+		}
+	};
+
+	// Another tab signed out.
+	const storageEventHandler = (event) => {
+		if (event.key === 'token' && !event.newValue) {
+			location.href = '/auth?state=logout';
 		}
 	};
 
@@ -1246,6 +1287,7 @@
 		};
 
 		window.addEventListener('message', windowMessageEventHandler);
+		window.addEventListener('storage', storageEventHandler);
 
 		let touchstartY = 0;
 
@@ -1373,6 +1415,8 @@
 		const unsubscribeQueueUser = user.subscribe(async (value) => {
 			if (queueUserId !== value?.id) {
 				clearFolderStates();
+				cachedChats.clear();
+				pendingChatRequest.set(null);
 				channelRequestQueues.set({});
 				queueUserId = value?.id;
 			}
@@ -1403,8 +1447,18 @@
 		};
 		window.addEventListener('beforeunload', beforeUnloadHandler);
 
-		const sessionUserRequest = localStorage.token ? getSessionUser(localStorage.token) : null;
-		sessionUserRequest?.catch(() => {});
+		const token = localStorage.token;
+		const sessionUserRequest = token ? getSessionUser(token) : null;
+		// The app is drawn once settings are in, so they load beside the config and translations.
+		sessionUserRequest
+			?.then((sessionUser) => {
+				if ($page.route.id?.startsWith('/(app)') && ['user', 'admin'].includes(sessionUser?.role)) {
+					const request = getUserSettings(token);
+					request.catch(() => {});
+					userSettingsRequest = { token, request };
+				}
+			})
+			.catch(() => {});
 
 		let backendConfig = null;
 		try {
@@ -1484,35 +1538,8 @@
 
 		await tick();
 
-		if (
-			document.documentElement.classList.contains('her') &&
-			document.getElementById('progress-bar')
-		) {
-			loadingProgress.subscribe((value) => {
-				const progressBar = document.getElementById('progress-bar');
-
-				if (progressBar) {
-					progressBar.style.width = `${value}%`;
-				}
-			});
-
-			await loadingProgress.set(100);
-
-			document.getElementById('splash-screen')?.remove();
-
-			const audio = new Audio(`/audio/greeting.mp3`);
-			const playAudio = () => {
-				audio.play();
-				document.removeEventListener('click', playAudio);
-			};
-
-			document.addEventListener('click', playAudio);
-
-			loaded = true;
-		} else {
-			document.getElementById('splash-screen')?.remove();
-			loaded = true;
-		}
+		document.getElementById('splash-screen')?.remove();
+		loaded = true;
 
 		// Auto-show SyncStatsModal when opened with ?sync=true (from community)
 		if (
@@ -1526,6 +1553,7 @@
 		return () => {
 			window.removeEventListener('resize', onResize);
 			window.removeEventListener('message', windowMessageEventHandler);
+			window.removeEventListener('storage', storageEventHandler);
 			document.removeEventListener('touchstart', touchstartHandler);
 			document.removeEventListener('touchmove', touchmoveHandler);
 			document.removeEventListener('touchend', touchendHandler);
@@ -1589,7 +1617,7 @@
 
 <a
 	href="#main-content"
-	class="sr-only focus:not-sr-only focus:absolute focus:top-2 focus:left-2 focus:z-[9999] focus:rounded-lg focus:bg-white focus:px-4 focus:py-2 focus:text-sm focus:font-medium focus:text-gray-900 focus:shadow-lg dark:focus:bg-gray-800 dark:focus:text-gray-100"
+	class="sr-only focus:not-sr-only focus:absolute focus:top-2 focus:start-2 focus:z-[9999] focus:rounded-lg focus:bg-base-0 focus:px-4 focus:py-2 focus:text-sm focus:font-medium focus:text-base-900 focus:shadow-lg dark:focus:bg-base-800 dark:focus:text-base-100"
 >
 	{$i18n.t('Skip to main content')}
 </a>
@@ -1617,23 +1645,8 @@
 	<SyncStatsModal bind:show={showSyncStatsModal} eventData={syncStatsEventData} />
 {/if}
 
+<div id="sr-announcer" class="sr-only" aria-live="polite" aria-atomic="true"></div>
+
 <div aria-live="polite">
-	<Toaster
-		theme={$theme.includes('dark')
-			? 'dark'
-			: $theme === 'system'
-				? window.matchMedia('(prefers-color-scheme: dark)').matches
-					? 'dark'
-					: 'light'
-				: 'light'}
-		richColors
-		position="top-right"
-		closeButton
-		toastOptions={{
-			classes: {
-				closeButton:
-					'!bg-white/80 !text-gray-500 !border-gray-200 hover:!bg-gray-50 hover:!text-gray-700 dark:!bg-gray-850 dark:!text-gray-400 dark:!border-gray-700 dark:hover:!bg-gray-800 dark:hover:!text-gray-200'
-			}
-		}}
-	/>
+	<Toaster />
 </div>

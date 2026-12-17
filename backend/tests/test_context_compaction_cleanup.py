@@ -33,7 +33,13 @@ async def test_delete_cleans_only_target_chats_checkpoints(tmp_path, monkeypatch
         id = Column(Text, primary_key=True)
         user_id = Column(Text)
         folder_id = Column(Text)
+        meta = Column(JSON)
         updated_at = Column(Integer)
+
+    class ChatFile(base):
+        __tablename__ = 'chat_file'
+        id = Column(Text, primary_key=True)
+        chat_id = Column(Text)
 
     class ChatMessage(base):
         __tablename__ = 'chat_message'
@@ -110,6 +116,10 @@ async def test_delete_cleans_only_target_chats_checkpoints(tmp_path, monkeypatch
         get_async_db_context=context,
         Chat=Chat,
         ChatMessage=ChatMessage,
+        ChatFile=ChatFile,
+        or_=__import__('sqlalchemy').or_,
+        and_=__import__('sqlalchemy').and_,
+        delete_resource_tags=AsyncMock(),
         ChatViewState=ChatViewState,
         ChatContextCheckpoint=ChatContextCheckpoint,
         ChatToolResult=ChatToolResult,

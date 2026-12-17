@@ -36,8 +36,8 @@ def checkpoint_dict(row) -> dict:
 
 
 async def read_snapshot_in_session(db, chat_id: str, *, lock=False) -> dict | None:
-    # These tables are already registered during normal app initialization. Read
-    # directly to avoid Chats.get_messages_map's legacy backfill side effects.
+    # Keep the same lock order as ChatTable. The chat row owns settings and
+    # branch position, while only normalized messages can establish V2 provenance.
     chat_table = Base.metadata.tables['chat']
     stmt = select(chat_table).where(chat_table.c.id == chat_id)
     if lock:
@@ -46,32 +46,54 @@ async def read_snapshot_in_session(db, chat_id: str, *, lock=False) -> dict | No
     if chat is None:
         return None
     data = copy.deepcopy(chat['chat'] or {})
-    messages = copy.deepcopy((data.get('history') or {}).get('messages') or {})
-    if not messages:
-        messages = {m['id']: m for m in data.get('messages') or [] if m.get('id')}
-    table = Base.metadata.tables.get('chat_message')
-    if table is not None:
-        stmt = select(table).where(table.c.chat_id == chat_id)
-        if lock:
-            stmt = stmt.with_for_update()
-        rows = (await db.execute(stmt)).mappings().all()
-        for row in rows:
-            identity = row['id'].removeprefix(f'{chat_id}-')
-            mapping = {'parent_id': 'parentId', 'model_id': 'model'}
-            message = {
-                mapping.get(k, k): copy.deepcopy(v)
-                for k, v in row.items()
-                if k not in {'chat_id', 'id', 'updated_at', 'created_at'} and v is not None
-            }
-            message['id'] = identity
-            message.setdefault('content', '')
-            messages[identity] = message
-    for identity, message in messages.items():
+    table = Base.metadata.tables['chat_message']
+    columns = [column for column in table.c if column.name != 'meta']
+    if 'meta' in table.c:
+        # Keep the potentially large private execution journals out of V2 reads.
+        from sqlalchemy import JSON, cast, func, type_coerce
+        from sqlalchemy.dialects.postgresql import JSONB
+
+        private = ('agent_execution', 'steering_run', 'steering_origin', 'program_calls')
+        if db.get_bind().dialect.name == 'sqlite':
+            meta = type_coerce(func.json_remove(table.c.meta, *(f'$.{key}' for key in private)), JSON)
+        else:
+            projected = cast(table.c.meta, JSONB)
+            for key in private:
+                projected = projected.delete_path([key])
+            from sqlalchemy import case
+
+            meta = case((func.json_typeof(table.c.meta) == 'object', cast(projected, JSON)), else_=table.c.meta)
+        columns.append(meta.label('meta'))
+    stmt = select(*columns).where(table.c.chat_id == chat_id)
+    if lock:
+        stmt = stmt.with_for_update()
+    rows = (await db.execute(stmt)).mappings().all()
+    messages = {}
+    mapping = {
+        'parent_id': 'parentId',
+        'model_id': 'model',
+        'status_history': 'statusHistory',
+        'context_summary': 'contextSummary',
+        'created_at': 'timestamp',
+    }
+    for row in rows:
+        identity = row['id'].removeprefix(f'{chat_id}-')
+        message = {
+            mapping.get(k, k): v
+            for k, v in row.items()
+            if k not in {'chat_id', 'id', 'updated_at', 'data'} and v is not None
+        }
+        for key, value in (row.get('data') or {}).items():
+            if key not in ('id', 'user_id', 'output', 'meta', 'done'):
+                message[key] = value
         message['id'] = identity
-    current = chat.get('current_message_id') or (data.get('history') or {}).get('currentId') or data.get('currentId')
-    shared_history = False
+        message.setdefault('content', '')
+        messages[identity] = message
+    current = chat.get('current_message_id')
+    # Automation run chats can be opened through the automation's grants.
+    shared_history = bool((chat.get('meta') or {}).get('automation_id'))
     shared_table = Base.metadata.tables.get('shared_chat')
-    if shared_table is not None:
+    if not shared_history and shared_table is not None:
         shares = (
             (await db.execute(select(shared_table.c.chat).where(shared_table.c.chat_id == chat_id))).scalars().all()
         )

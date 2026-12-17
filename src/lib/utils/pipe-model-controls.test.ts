@@ -1,3 +1,4 @@
+import { machineIdOf } from '$lib/utils/machines';
 import { readFileSync } from 'node:fs';
 import { parse } from 'svelte/compiler';
 import { ScriptTarget, transpileModule } from 'typescript';
@@ -38,6 +39,7 @@ it('sends canonical legacy pipe reasoning through the actual chat fallback', asy
 		async (_token: string, _body: any, _baseUrl: string) => null
 	);
 	const scope = {
+		machineIdOf,
 		model,
 		controlSelections,
 		effort,
@@ -45,14 +47,14 @@ it('sends canonical legacy pipe reasoning through the actual chat fallback', asy
 		supportsModelControls
 	};
 	const body = `
-		const { model, controlSelections, effort, generateOpenAIChatCompletion, supportsModelControls } = scope;
+		const { machineIdOf,model, controlSelections, effort, generateOpenAIChatCompletion, supportsModelControls } = scope;
 		const temporaryController = { capture: () => () => true };
   let chatFiles = [];
 		const params = {}, controlAdvancedParams = { reasoning_effort: 'low' };
 		const reasoningEffortByModel = { [model.id]: effort }, $models = [model];
-		const $selectedTerminalId = null;
+		const $selectedMachineId = null;
 		const $settings = {}, $config = { features: {} }, $user = {}, $socket = {};
-		const terminalContext = null, $temporaryChat = false, $selectedFolder = null, embedded = false;
+		const machineContext = null, $temporaryChat = false, $selectedFolder = null, embedded = false;
 		const selectedToolIds = [], selectedSkillIds = [], selectedFilterIds = [];
 		const localStorage = { token: 'synthetic-token' }, WEBUI_BASE_URL = '';
 		const tick = async () => {}, scrollToBottom = () => {}, shouldAutoScrollResponse = () => false;

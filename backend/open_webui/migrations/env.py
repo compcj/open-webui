@@ -8,8 +8,9 @@ import logging.config
 
 import alembic.context
 from alembic.runtime.migration import MigrationContext
-from open_webui.env import DATABASE_PASSWORD, DATABASE_SCHEMA, DATABASE_URL, LOG_FORMAT
+from open_webui.env import DATABASE_PASSWORD, DATABASE_SCHEMA, DATABASE_URL, GLOBAL_LOG_LEVEL, LOG_FORMAT
 from open_webui.internal.db import enable_iam_token_auth, extract_ssl_params_from_url, reattach_ssl_params_to_url
+from open_webui.migrations.chat_history import protect_chat_history
 from open_webui.models.auths import Auth
 from open_webui.models.calendar import Calendar, CalendarEvent, CalendarEventAttendee  # noqa: F401
 from open_webui.models.chat_messages import ChatMessage  # noqa: F401
@@ -23,6 +24,7 @@ from sqlalchemy import create_engine, engine_from_config, inspect, pool
 alembic_config = alembic.context.config
 if alembic_config.config_file_name:
     logging.config.fileConfig(alembic_config.config_file_name, disable_existing_loggers=False)
+    logging.root.setLevel(GLOBAL_LOG_LEVEL)
 if LOG_FORMAT == 'json':
     from open_webui.env import JSONFormatter
 
@@ -106,7 +108,7 @@ def run_migrations_online() -> None:
             connection=live_connection,
             target_metadata=migration_metadata,
         )
-        with alembic.context.begin_transaction():
+        with protect_chat_history(alembic.context.get_context().script), alembic.context.begin_transaction():
             alembic.context.run_migrations()
 
 

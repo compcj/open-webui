@@ -7,6 +7,7 @@ from urllib.parse import quote
 from open_webui.utils.json_codec import JSONCodec
 from open_webui.models.chats import ChatModel, Chats
 from open_webui.utils.auth import decode_token
+from open_webui.utils.machines import machine_id_of, normalize_machine_id
 
 
 def model_id(state):
@@ -14,15 +15,15 @@ def model_id(state):
     if model != state['model']:
         # Keeps CLI model names apart that only differ in the replaced characters.
         model = f'{model}-{hashlib.sha256(state["model"].encode()).hexdigest()[:8]}'
-    return f'agent:{quote(state["terminal_id"], safe="")}:{state["provider"]}:{model}'
+    return f'agent:{quote(machine_id_of(state), safe="")}:{state["provider"]}:{model}'
 
 
 def legacy_model_id(state):
-    return f'agent:{quote(state["terminal_id"], safe="")}:{state["provider"]}:{quote(state["model"], safe="")}'
+    return f'agent:{quote(machine_id_of(state), safe="")}:{state["provider"]}:{quote(state["model"], safe="")}'
 
 
 async def ensure_chat_selections(chat):
-    if all(key in (chat.chat or {}) for key in ('models', 'terminal_id', 'working_directory')):
+    if all(key in (chat.chat or {}) for key in ('models', 'machine_id', 'working_directory')):
         return chat
     state = await get_session(chat)
     if not state:
@@ -31,10 +32,10 @@ async def ensure_chat_selections(chat):
         if row is None:
             return chat
         # Check missing fields under the lock so concurrent selection changes win.
-        data = dict(row.chat or {})
+        data = normalize_machine_id(dict(row.chat or {}))
         data.setdefault('models', [model_id(state)])
-        data.setdefault('terminal_id', state['terminal_id'])
-        if data['terminal_id'] == state['terminal_id']:
+        data.setdefault('machine_id', state['terminal_id'])
+        if data['machine_id'] == state['terminal_id']:
             data.setdefault('working_directory', state['cwd'])
         row.chat = data
         chat = ChatModel.model_validate(row)
@@ -72,7 +73,7 @@ def _state(message):
     token = (message.get('meta') or {}).get('agent')
     state = decode_token(token) if isinstance(token, str) else None
     if isinstance(state, dict) and (state.get('typ') == 'agent_session' or state.get('purpose') == 'terminal-agent'):
-        return state
+        return {**state, 'machine_id': machine_id_of(state), 'terminal_id': machine_id_of(state)}
     return None
 
 

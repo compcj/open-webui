@@ -22,6 +22,36 @@ BACKEND = Path(__file__).parents[1] / 'open_webui'
 def load_functions(namespace, path, names):
     names = set(names)
     namespace.setdefault('JSONCodec', json)
+    namespace.setdefault('copy', copy)
+    if path == 'utils/chat.py' and 'generate_chat_completion' in names:
+        names.add('dispatch_chat_completion')
+        namespace.setdefault('log_model_usage', lambda *args, **kwargs: None)
+        namespace.setdefault('get_response_usage', lambda data: data.get('usage', {}))
+    if path == 'utils/memory.py':
+        names.update({'model_allows_memory', 'is_folder_only'})
+    if path == 'utils/middleware.py':
+        from unittest.mock import AsyncMock
+
+        namespace.setdefault('has_upcoming_reply', AsyncMock(return_value=False))
+        namespace.setdefault('get_response_usage', lambda data: data.get('usage', {}))
+        if 'build_terminal_file_tool_result' in names:
+            names.update({'build_machine_file_tool_result', 'machine_event_handler', 'parse_machine_tool_result'})
+
+    namespace.setdefault('re', re)
+    if path in ('utils/tool_approval.py', 'utils/middleware.py'):
+        namespace.setdefault(
+            'machine_id_of', lambda data: (data or {}).get('machine_id') or (data or {}).get('terminal_id')
+        )
+    if path == 'routers/openai.py':
+        namespace.setdefault('set_audit_model', lambda model_id: None)
+    if path == 'utils/middleware.py':
+        if 'get_source_context' in names:
+            names.update({'get_citation_ids', 'split_paragraphs', 'mark_paragraphs', 'get_source_paragraphs'})
+        if 'streaming_chat_response_handler' in names:
+            from unittest.mock import AsyncMock
+
+            namespace.setdefault('append_response_stream', AsyncMock(return_value=0))
+
     if path == 'utils/middleware.py':
         from open_webui.utils.gemini_signatures import gemini_signature_fields, strip_gemini_signature
 
@@ -65,6 +95,18 @@ def load_functions(namespace, path, names):
         for node in tree.body
         if isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef, ast.ClassDef)) and node.name in names
     ]
+    if path in {'utils/misc.py', 'utils/middleware.py'}:
+        nodes = [
+            node
+            for node in tree.body
+            if isinstance(node, ast.Assign)
+            and any(
+                isinstance(t, ast.Name)
+                and t.id
+                in {'PARAGRAPH_IDS_KEY', 'FILE_CONTEXT_RE', 'CITATION_TOOL_NAMES', 'SENTENCE_END_RE', 'BLANK_LINE_RE'}
+                for t in node.targets
+            )
+        ] + nodes
     if path == 'utils/tool_search.py':
         nodes = [
             node
@@ -104,11 +146,11 @@ def runtime():
         'log': logging.getLogger(__name__),
         'escape': escape,
         're': re,
-        'RAG_SOURCE_METADATA_KEYS': ['page', 'page_label', 'start_index'],
+        'RETRIEVAL_SOURCE_METADATA_KEYS': ['page', 'page_label', 'start_index'],
         'uuid': uuid,
         'Config': SimpleNamespace(get=get_config),
         'prompt_template': prompt_template,
-        'RAG_SYSTEM_CONTEXT': False,
+        'RETRIEVAL_SYSTEM_CONTEXT': False,
         'citations_enabled': True,
         'event_emitter': emit,
         'request': object(),
@@ -185,7 +227,7 @@ async def apply_round(runtime, sources):
     if ns['source_ids'] is None:
         ns['source_ids'] = ns['get_tool_citation_source_ids'](ns['metadata']['sources'], [])
         ns['form_data']['messages'] = await ns['apply_source_context_to_messages'](
-            ns['request'], ns['form_data']['messages'], ns['metadata']['sources'], ns['user_message']
+            ns['request'], ns['form_data']['messages'], ns['metadata']['sources'], ns['source_ids'], ns['user_message']
         )
     # The parser is exercised separately with actual tool payloads. Here it returns
     # the mixed source fixtures so the production attachment/event boundary runs.
@@ -240,7 +282,7 @@ async def test_native_tool_sources_do_not_rewrite_existing_messages(runtime):
 @pytest.mark.asyncio
 @pytest.mark.parametrize('system_context', [False, True])
 async def test_native_round_preserves_thirty_search_snippets_and_links(runtime, system_context):
-    runtime.ns['RAG_SYSTEM_CONTEXT'] = system_context
+    runtime.ns['RETRIEVAL_SYSTEM_CONTEXT'] = system_context
     content = await apply_round(runtime, search_sources(runtime, [hit(i) for i in range(1, 31)]))
     elements = tool_elements(content)
     assert len(elements) == 30
@@ -302,7 +344,7 @@ async def test_citations_disabled_leaves_messages_and_events_unchanged(runtime):
 @pytest.mark.asyncio
 @pytest.mark.parametrize('system_context', [False, True])
 async def test_file_only_rag_keeps_its_template_and_placement(runtime, system_context):
-    runtime.ns['RAG_SYSTEM_CONTEXT'] = system_context
+    runtime.ns['RETRIEVAL_SYSTEM_CONTEXT'] = system_context
     sources = [
         {
             'source': {'id': 'file-1', 'name': 'manual.txt'},
@@ -311,7 +353,7 @@ async def test_file_only_rag_keeps_its_template_and_placement(runtime, system_co
         }
     ]
     messages = await runtime.ns['apply_source_context_to_messages'](
-        object(), runtime.ns['form_data']['messages'], sources, 'Read the original sources.'
+        object(), runtime.ns['form_data']['messages'], sources, {}, 'Read the original sources.'
     )
     target = messages[0] if system_context else messages[-1]
     assert 'FILE TEMPLATE' in target['content']

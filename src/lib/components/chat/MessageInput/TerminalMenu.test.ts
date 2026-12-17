@@ -3,11 +3,11 @@ import { parse } from 'svelte/compiler';
 import { ScriptTarget, transpileModule } from 'typescript';
 import { describe, expect, it, vi } from 'vitest';
 
-const source = readFileSync(new URL('./TerminalMenu.svelte', import.meta.url), 'utf8');
+const source = readFileSync(new URL('./MachineMenu.svelte', import.meta.url), 'utf8');
 type Declaration = { id: { name: string }; start: number; end: number };
 const selectors = parse(source)
 	.instance!.content.body.flatMap((node: any) => node.declarations ?? [])
-	.filter((node: Declaration) => node.id.name === 'toggleTerminal')
+	.filter((node: Declaration) => node.id.name === 'toggleMachine')
 	.map((node: Declaration) => `const ${source.slice(node.start, node.end)};`)
 	.join('\n');
 const createMenu = new Function(
@@ -17,11 +17,11 @@ const createMenu = new Function(
 	const { $config, $settings, window, showTabs, directTerminals } = deps;
 	const settings = {set() {}}, refreshTerminalServersStore = async () => {};
 	const closeMenu = () => {}, chatId = 'chat';
-	let $selectedTerminalId = null;
-	const selectedTerminalId = { set(value) { $selectedTerminalId = value; } };
-	const selectTerminal = (store, value) => store.set(value);
+	let $selectedMachineId = null;
+	const selectedMachineId = { set(value) { $selectedMachineId = value; } };
+	const locked=false;const onSelect = value => selectedMachineId.set(value);
 	${selectors}
-	return { toggleTerminal };
+	return { toggleMachine };
 `,
 		{ compilerOptions: { target: ScriptTarget.ES2022 } }
 	).outputText
@@ -44,10 +44,10 @@ describe.each(['system', 'https://terminal.test'])('selection of %s', (id) => {
 				window: { matchMedia: () => ({ matches: desktop }) },
 				showTabs
 			});
-			await menu.toggleTerminal(id);
+			await menu.toggleMachine(id);
 			expect(showTabs.set.mock.calls).toEqual(opens ? [['files']] : []);
 			showTabs.set.mockClear();
-			await menu.toggleTerminal(id);
+			await menu.toggleMachine(id);
 			expect(showTabs.set).not.toHaveBeenCalled();
 		}
 	);

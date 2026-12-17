@@ -9,10 +9,13 @@ from urllib.parse import quote
 import pytest
 
 from test_web_tool_citations import load_functions
+from open_webui.utils.machines import machine_id_of
 
 
 def session_namespace(messages, execution):
     namespace = {
+        'JSONCodec': __import__('json'),
+        'machine_id_of': machine_id_of,
         'hashlib': hashlib,
         'json': __import__('json'),
         'Chats': SimpleNamespace(
@@ -98,7 +101,7 @@ async def test_incomplete_evidence_reconstructs_from_visible_text(record):
 
 
 def test_legacy_aliases_require_one_live_catalog_identity():
-    ns = {'re': re, 'hashlib': hashlib, 'quote': quote}
+    ns = {'JSONCodec': __import__('json'), 'machine_id_of': machine_id_of, 're': re, 'hashlib': hashlib, 'quote': quote}
     load_functions(ns, 'utils/agents/session.py', {'model_id', 'legacy_model_id'})
     load_functions(ns, 'utils/agents/discovery.py', {'resolve_catalog_model'})
     state = {'terminal_id': 'device:1', 'provider': 'codex', 'model': 'gpt.6'}
@@ -110,7 +113,7 @@ def test_legacy_aliases_require_one_live_catalog_identity():
 
 
 def test_reference_migration_keeps_unverified_ids_and_other_terminal():
-    ns = {'re': re, 'hashlib': hashlib, 'quote': quote}
+    ns = {'JSONCodec': __import__('json'), 'machine_id_of': machine_id_of, 're': re, 'hashlib': hashlib, 'quote': quote}
     load_functions(ns, 'utils/agents/session.py', {'model_id', 'legacy_model_id'})
     load_functions(ns, 'utils/agents/discovery.py', {'resolve_catalog_model'})
     load_functions(ns, 'utils/agents/references.py', {'migrate_ids'})
@@ -136,7 +139,12 @@ async def test_sibling_checkpoint_requires_a_provider_fork_even_at_same_timestam
 
 @pytest.mark.asyncio
 async def test_editing_the_signed_checkpoint_invalidates_native_replay():
-    ns = {'hashlib': hashlib, 'json': __import__('json')}
+    ns = {
+        'JSONCodec': __import__('json'),
+        'machine_id_of': machine_id_of,
+        'hashlib': hashlib,
+        'json': __import__('json'),
+    }
     load_functions(ns, 'utils/agents/session.py', {'branch_digest', 'content_digest'})
     message = sample()
     previous = {'id': 'u', 'role': 'user', 'content': 'original', 'parentId': None, 'user_id': 'author'}

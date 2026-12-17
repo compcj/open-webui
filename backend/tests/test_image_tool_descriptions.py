@@ -5,6 +5,7 @@ import copy
 import inspect
 import json
 import logging
+import ntpath
 import re
 from functools import cache
 from types import SimpleNamespace
@@ -28,6 +29,8 @@ def tool_context(image_router):
     engines = load_engines_module()
     context.namespace.update(
         SimpleNamespace=SimpleNamespace,
+        ntpath=ntpath,
+        asyncio=asyncio,
         get_image_tool_settings=image_router.connections.get_image_tool_settings,
         get_requested_image_model=image_router.connections.get_requested_image_model,
         resolve_image_generation_config=engines.resolve_image_generation_config,
@@ -52,7 +55,7 @@ def tool_context(image_router):
         image_edits=AsyncMock(return_value=[]),
         log=logging.getLogger(__name__),
     )
-    extract(BACKEND / 'tools/builtin.py', ['generate_image', 'edit_image'], context.namespace)
+    extract(BACKEND / 'tools/builtin.py', ['generate_image'], context.namespace)
     extract(
         BACKEND / 'utils/tools.py',
         [
@@ -67,12 +70,15 @@ def tool_context(image_router):
         ],
         context.namespace,
     )
-    # Isolate the two image tools; their implementations and schema factory are real.
+    # Exercise the single image tool with its real implementation and schema factory.
     context.model = {
         'info': {
             'meta': {
                 'builtinTools': {
                     'time': False,
+                    'chats': False,
+                    'users': False,
+                    'skills': False,
                     'user_input': False,
                     'knowledge': False,
                     'tasks': False,
@@ -128,15 +134,17 @@ def base_spec(context, name):
 def test_real_tool_schemas_follow_selected_engine(tool_context, engine_id, generation, edit):
     tool_context.metadata['image_generation_engine_id'] = engine_id
     actual = tool_context.tools({'image_generation': True})
-    for name, suffix in [('generate_image', generation), ('edit_image', edit)]:
-        expected = base_spec(tool_context, name)
-        if suffix:
-            expected['description'] += '\n\n' + suffix
-        assert actual[name]['spec'] == expected
+    assert 'edit_image' not in actual
+    expected = base_spec(tool_context, 'generate_image')
+    suffix = '\n'.join(part for part in [generation, f'When editing: {edit}' if edit else ''] if part)
+    if suffix:
+        expected['description'] += '\n\n' + suffix
+    assert actual['generate_image']['spec'] == expected
+    assert 'image_urls' in expected['parameters']['properties']
 
 
 def test_concurrent_requests_and_config_updates_do_not_mutate_cached_schemas(tool_context):
-    before = {name: base_spec(tool_context, name) for name in ('generate_image', 'edit_image')}
+    before = base_spec(tool_context, 'generate_image')
 
     async def request(engine_id):
         return await tool_context.namespace['get_builtin_tools'](
@@ -152,23 +160,25 @@ def test_concurrent_requests_and_config_updates_do_not_mutate_cached_schemas(too
     first, second, again = asyncio.run(concurrent())
     assert (
         first['generate_image']['spec']['description']
-        == before['generate_image']['description'] + '\n\nDraw in English.\n保留细节。'
+        == before['description'] + '\n\nDraw in English.\n保留细节。\nWhen editing: Edit A'
     )
-    assert second['generate_image']['spec']['description'] == before['generate_image']['description'] + '\n\nDraw B'
+    assert second['generate_image']['spec']['description'] == before['description'] + '\n\nDraw B\nWhen editing: Edit B'
     assert again['generate_image']['spec'] == first['generate_image']['spec']
     first['generate_image']['spec']['description'] = 'mutated'
     tool_context.config_values['images.profiles'][0]['tool_description_suffix'] = 'Updated'
     refreshed = asyncio.run(request('a'))
-    assert refreshed['generate_image']['spec']['description'] == before['generate_image']['description'] + '\n\nUpdated'
-    for name in before:
-        assert base_spec(tool_context, name) == before[name]
+    assert (
+        refreshed['generate_image']['spec']['description']
+        == before['description'] + '\n\nUpdated\nWhen editing: Edit A'
+    )
+    assert base_spec(tool_context, 'generate_image') == before
 
 
 def test_suffixes_are_not_added_to_generated_image_prompts(tool_context):
     tool_context.metadata['image_generation_engine_id'] = 'a'
     tools = tool_context.tools({'image_generation': True})
     asyncio.run(tools['generate_image']['callable'](prompt='A forest'))
-    asyncio.run(tools['edit_image']['callable'](prompt='A red coat', image_urls=['synthetic.png']))
+    asyncio.run(tools['generate_image']['callable'](prompt='A red coat', image_urls=['synthetic.png']))
     generation = tool_context.namespace['image_generations'].await_args.kwargs['form_data']
     edit = tool_context.namespace['image_edits'].await_args.kwargs['form_data']
     assert (generation.prompt, generation.engine_id) == ('A forest', 'a')
@@ -189,21 +199,31 @@ def test_tool_descriptions_preserve_existing_image_gates(tool_context, gate):
     if gate == 'editing':
         tool_context.config_values['images.edit.enable'] = False
     tools = tool_context.tools(features)
-    if gate != 'editing':
+    assert 'edit_image' not in tools
+    if gate == 'editing':
+        spec = tools['generate_image']['spec']
+        assert 'image_urls' not in spec['parameters']['properties']
+        assert 'Default edit' not in spec['description']
+        outcome = asyncio.run(tools['generate_image']['callable'](prompt='Red', image_urls=['synthetic.png']))
+        assert 'disabled' in json.loads(outcome)['error']
+        tool_context.namespace['image_edits'].assert_not_awaited()
+    elif gate == 'generation':
+        spec = tools['generate_image']['spec']
+        assert 'image_urls' in spec['parameters']['required']
+        assert 'Default generation' not in spec['description']
+        assert 'Default edit' in spec['description']
+    else:
         assert 'generate_image' not in tools
-    if gate != 'generation':
-        assert 'edit_image' not in tools
 
 
 def test_empty_defaults_keep_original_schema(tool_context):
     tool_context.config_values['image_generation.tool_description_suffix'] = ' \n '
     tool_context.config_values['images.edit.tool_description_suffix'] = None
     actual = tool_context.tools({'image_generation': True})
-    for name in ('generate_image', 'edit_image'):
-        assert actual[name]['spec'] == base_spec(tool_context, name)
+    assert actual['generate_image']['spec'] == base_spec(tool_context, 'generate_image')
 
 
-def test_selected_disabled_editor_removes_only_edit_tool(tool_context):
+def test_selected_disabled_editor_removes_edit_inputs_and_blocks_execution(tool_context):
     tool_context.config_values['image_generation.engines'].append(
         profile(id='disabled', name='Generation Only', edit={'engine': 'disabled'})
     )
@@ -212,6 +232,12 @@ def test_selected_disabled_editor_removes_only_edit_tool(tool_context):
     assert 'generate_image' in actual
     assert 'edit_image' not in actual
 
+    assert 'image_urls' not in actual['generate_image']['spec']['parameters']['properties']
+    outcome = asyncio.run(actual['generate_image']['callable'](prompt='Red', image_urls=['synthetic.png']))
+    assert 'disabled' in json.loads(outcome)['error']
+    tool_context.namespace['image_edits'].assert_not_awaited()
+
     for engine_id in ('a', 'default-editor', None, 'deleted'):
         tool_context.metadata['image_generation_engine_id'] = engine_id
-        assert 'edit_image' in tool_context.tools({'image_generation': True})
+        spec = tool_context.tools({'image_generation': True})['generate_image']['spec']
+        assert 'image_urls' in spec['parameters']['properties']

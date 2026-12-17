@@ -20,7 +20,9 @@ const createChat = (temporary = false, author = 'actor') => {
 	const body = `
   const $chatId = temporary ? 'temporary-chat' : 'saved-chat';
   const $user = { id: 'actor' };
-  const history = { messages: { reply: { user_id: author } } };
+  const tick=async()=>{}, bridge=null, $i18n={t:text=>text}, warnings=[], toast={warning:msg=>warnings.push(msg)};
+ const history = { messages: { reply: { user_id: author }, sibling:{user_id:author},
+ steering:{role:'user', parentId:'reply', user_id:author,meta:{status:'pending'}} } };
   let browserInteractions = [], browserApprovalMode = null, eventInteractionId = null;
   let showEventConfirmation = false, eventCallback = () => {};
   const isTemporaryChatId = () => temporary;
@@ -28,7 +30,7 @@ const createChat = (temporary = false, author = 'actor') => {
   const tabbed = false; const temporaryController = { identity: null, capture: () => () => true, disconnect: () => {} };
   const console = { log: () => {} };
   ${declarations}
-  return { event: chatEventHandler, pending: () => browserInteractions, resolve: resolveBrowserInteraction,
+  return { history, warnings, event: chatEventHandler, pending: () => browserInteractions, resolve: resolveBrowserInteraction,
    disconnect: () => typeof handleInteractionDisconnect === 'function' ? handleInteractionDisconnect() : cancelBrowserInteractions() };
  `;
 	return new Function(
@@ -75,5 +77,31 @@ describe('saved interaction reconnect lifecycle', () => {
 		chat.disconnect();
 		expect(callback).toHaveBeenCalledWith({ status: 'cancelled', answers: {} });
 		expect(chat.pending()).toHaveLength(0);
+	});
+});
+
+describe('Agent delivery updates', () => {
+	const notification = (status: string, message_id = 'reply') => ({
+		chat_id: 'saved-chat',
+		message_id,
+		data: { type: 'chat:message:steering', data: { id: 'steering', status } }
+	});
+	it('settles once for the matching reply and user', async () => {
+		const chat = createChat();
+		await chat.event(notification('delivered', 'sibling'));
+		expect(chat.history.messages.steering.meta.status).toBe('pending');
+		await chat.event(notification('delivered'));
+		await chat.event(notification('uncertain'));
+		expect(chat.history.messages.steering.meta.status).toBe('delivered');
+		expect(chat.warnings).toEqual([]);
+		const other = createChat(false, 'other');
+		await other.event(notification('delivered'));
+		expect(other.history.messages.steering.meta.status).toBe('pending');
+	});
+	it('warns on unconfirmed delivery and removes it from the pending queue', async () => {
+		const chat = createChat();
+		await chat.event(notification('uncertain'));
+		expect(chat.history.messages.steering.meta.status).toBe('uncertain');
+		expect(chat.warnings).toHaveLength(1);
 	});
 });

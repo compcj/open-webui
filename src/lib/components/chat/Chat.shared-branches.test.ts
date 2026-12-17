@@ -11,7 +11,7 @@ const createViewer = () =>
 		transpileModule(
 			`
 let history={currentId:'old',messages:{prompt:{id:'prompt',role:'user',parentId:null,childrenIds:['old']},old:{id:'old',role:'assistant',parentId:'prompt',childrenIds:[],done:true,user_id:'viewer'}}};
-const generating=false,taskIds=null,$user={id:'viewer'},chat={user_id:'viewer'};let scrolls=0;const autoScrollToBottom=()=>scrolls++;
+const messageStreams={};const generating=false,runIds=null,$user={id:'viewer'},chat={user_id:'viewer'};let scrolls=0;const autoScrollToBottom=()=>scrolls++;
 const ${source.slice(node.start, node.end)};
 return {merge:mergeChatMessages,state:()=>({history,scrolls})};`,
 			{ compilerOptions: { target: ScriptTarget.ES2022 } }

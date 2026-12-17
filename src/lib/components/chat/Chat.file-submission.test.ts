@@ -1,3 +1,4 @@
+import { machineIdOf } from '$lib/utils/machines';
 import { readFileSync } from 'node:fs';
 import { parse } from 'svelte/compiler';
 import { ScriptTarget, transpileModule } from 'typescript';
@@ -33,6 +34,7 @@ const names = new Set([
 	'resetWebSearchConfirmation',
 	'sendQueuedMessageNow',
 	'settleQueuedSubmission',
+	'adoptQueuedSubmissions',
 	'hasPendingQueuedSubmission',
 	'submitQueuedMessages'
 ]);
@@ -41,13 +43,24 @@ const declarations = parse(source)
 	.filter((node: any) => names.has(node.id?.name))
 	.map((node: any) => `const ${source.slice(node.start, node.end)};`)
 	.join('\n');
-const createChat = ({ temporary = false, search = false, busy = false } = {}) => {
+const createChat = ({
+	temporary = false,
+	search = false,
+	busy = false,
+	agent = false,
+	side = false,
+	folder = false
+} = {}) => {
 	const submitted = vi.fn(),
 		initChatHandler = vi.fn(),
 		setText = vi.fn(),
 		openWebSearchConfirm = vi.fn();
 	const scope = {
+		machineIdOf,
+		side,
+		folder,
 		submitted,
+		agent,
 		initChatHandler,
 		setText,
 		openWebSearchConfirm,
@@ -57,12 +70,12 @@ const createChat = ({ temporary = false, search = false, busy = false } = {}) =>
 	};
 	const code = `
  const {${Object.keys(scope).join(',')}}=scope;
- const contextCompactionMode='legacy',temporaryController={chatId:null};
- let $chatId=temporary?'':'saved-chat', $temporaryChat=temporary, $user={id:'actor'},localStorage={token:'token'};
+ const canUseMachine=true,$selectedFolder=folder?{id:"folder"}:null,isPerChatMachine=()=>false; const contextCompactionMode='legacy',temporaryController={chatId:null};
+ let $chatId=temporary||side?'':'saved-chat', $temporaryChat=temporary, $user={id:'actor'},localStorage={token:'token'};
  let history={currentId:busy?'reply':null,messages:busy?{reply:{id:'reply',role:'assistant',done:false}}:{}};
  let prompt='composer draft', files=[{id:'composer-file'}],chatFiles=[],selectedModels=['model'],selectedModelIds=['model'];
  const $models=[{id:'model'}],$config={features:{enable_web_search_confirmation:search}},$settings={enableMessageQueue:true};
- const chat = {user_id:'actor'}, $tools = [{id:'required', auth_type:'oauth'}], $socket={id:'socket'},embedded=false,tabbed=false,fullWidthTabs=false,agentModelId=undefined,onCreateEmbeddedChat=null,chatId={set:async id=>{$chatId=id;}};
+ const chat = {user_id:'actor'}, $tools = [{id:'required', auth_type:'oauth'}], $socket={id:'socket'},embedded=side,tabbed=side,fullWidthTabs=false,agentModelId=agent?"agent":undefined,onCreateEmbeddedChat=null,onBeforeNoteSubmit=null,chatId={set:async id=>{$chatId=id;}};
  const isTemporaryChatId=id=>id?.startsWith('temporary:'),createTemporaryChatId=()=> 'temporary:synthetic',tick=async()=>{},emitTyping=()=>{},equal=(a,b)=>JSON.stringify(a)===JSON.stringify(b);
  const getChatVariablesForm=()=>({conflicts:[],missing:false,empty:false}),chatVariables={};
  let pendingOAuthTools=[],processing='',webSearchActive=search,webSearchConfirmed=false,pendingWebSearchPrompt=null,pendingWebSearchSubmission=null,pendingWebSearchToggleModelId,webSearchConfirmTimeout,showWebSearchConfirm=false;
@@ -70,12 +83,22 @@ const createChat = ({ temporary = false, search = false, busy = false } = {}) =>
  const $i18n={t:x=>x},toast={error:()=>{},warning:()=>{}},messageInput={setText};
  let $chatRequestQueues={}; const chatRequestQueues={update:fn=>{$chatRequestQueues=fn($chatRequestQueues);}};
  const processingQueueChats=new Set(),stoppingChats=new Map(); let seq=0; const uuidv4=()=>String(++seq);
- let transportGate=null,releaseTransport; const submitPrompt=async(text,attached)=>{submitted({text,attached,chatId:$chatId}); await transportGate; return {status:'submitted'};};
- const stopResponse=async()=>true, clearCommandInput=()=>{}, initializeTerminalDirectory=async()=>{}, tabs=null, $selectedTerminalId=null, terminalContext=null;
+ let transportGate=null,releaseTransport; const submitPrompt=async(text,attached,bridge,submission)=>{
+   submitted({text,attached,chatId:$chatId});
+   await transportGate;
+   if ($chatId === '' && !$temporaryChat) {
+     adoptQueuedSubmissions('', 'new-id', submission);
+     $chatId='new-id';
+   }
+   return {status:'submitted'};
+ };
+ const stopResponse=async()=>true, clearCommandInput=()=>{}, initializeMachineDirectory=async()=>{}, tabs=null, $selectedMachineId=null, machineContext=null;
  initChatHandler.mockImplementation(async()=>{$chatId='created-chat';return $chatId;});
  messageInput.uploadPendingFiles=async()=>{files[0].status='uploaded';return true;};
  ${declarations}
- return {holdTransport:()=>{transportGate=new Promise(resolve=>releaseTransport=resolve);},releaseTransport:()=>releaseTransport(),submit:submitHandler,preparePending:()=>{$chatId='';files=[{id:'upload',status:'pending',file:new File(['synthetic'],'file.txt')}];},ask:()=>askFile('Explain file',{type:'filesystem',terminal_id:'system',path:'/work/file.md',session_id:$chatId||null}),cancel:cancelWebSearch,sendNow:()=>sendQueuedMessageNow(($chatRequestQueues[$chatId]??[])[0]?.id),removeQueued:()=>{$chatRequestQueues[$chatId]=[];},recoverOAuth:()=>{pendingOAuthTools=[];},queueFor:id=>$chatRequestQueues[id]??[],confirm:confirmWebSearch,drain:()=>processNextInQueue($chatId),
+ return {queueUpload:()=>{$chatId='';$chatRequestQueues['']=[{id:'one',prompt:'report',files:[{type:'file',status:'uploaded'}]}];},
+ queueMore:()=>{$chatRequestQueues[''].push({id:'two',prompt:'report',files:[{type:'filesystem',session_id:null}]});},
+ usesBackendQueue,holdTransport:()=>{transportGate=new Promise(resolve=>releaseTransport=resolve);},releaseTransport:()=>releaseTransport(),submit:submitHandler,preparePending:()=>{$chatId='';files=[{id:'upload',status:'pending',file:new File(['synthetic'],'file.txt')}];},ask:()=>askFile('Explain file',{type:'filesystem',machine_id:'system',path:'/work/file.md',session_id:$chatId||null}),cancel:cancelWebSearch,sendNow:()=>sendQueuedMessageNow(($chatRequestQueues[$chatId]??[])[0]?.id),removeQueued:()=>{$chatRequestQueues[$chatId]=[];},recoverOAuth:()=>{pendingOAuthTools=[];},queueFor:id=>$chatRequestQueues[id]??[],confirm:confirmWebSearch,drain:()=>processNextInQueue($chatId),
  state:()=>({chatId:$chatId,prompt,files,queue:$chatRequestQueues[$chatId]??[]}),
  finish:()=>{history.messages.reply.done=true;},unconfirm:()=>{webSearchConfirmed=false;},
  change:kind=>{if(kind==='chat'){$chatId='other';history={currentId:null,messages:{}};}if(kind==='account')$user={id:'other'};if(kind==='token')localStorage.token='other';if(kind==='model'){selectedModels=['other'];selectedModelIds=['other'];}if(kind==='destroy')chatSubmissionAlive=false;},
@@ -88,11 +111,40 @@ const createChat = ({ temporary = false, search = false, busy = false } = {}) =>
 			transpileModule(code, { compilerOptions: { target: ScriptTarget.ES2022 } }).outputText
 		)(scope),
 		submitted,
+		agent,
 		initChatHandler,
 		setText,
 		openWebSearchConfirm
 	};
 };
+describe('native Agent steering', () => {
+	it('adopts only unsent entries when an uploaded file creates a saved chat', async () => {
+		const chat = createChat();
+		chat.queueUpload();
+		chat.holdTransport();
+		const sending = chat.drain();
+		await vi.waitFor(() => expect(chat.submitted).toHaveBeenCalledOnce());
+		chat.queueMore();
+		chat.releaseTransport();
+		await sending;
+		expect(chat.state().chatId).toBe('new-id');
+		expect(chat.queueFor('')).toHaveLength(0);
+		expect(chat.state().queue).toEqual([
+			{ id: 'two', prompt: 'report', files: [{ type: 'filesystem', session_id: 'new-id' }] }
+		]);
+		expect(chat.submitted).toHaveBeenCalledOnce();
+	});
+
+	it('uses the owner-only backend queue for text and defers files locally', () => {
+		const chat = createChat({ busy: true, agent: true });
+		expect(chat.usesBackendQueue()).toBe(true);
+		expect(chat.usesBackendQueue([{ type: 'file' }])).toBe(false);
+		expect(chat.usesBackendQueue([{ type: 'filesystem' }])).toBe(false);
+		chat.change('account');
+		expect(chat.usesBackendQueue()).toBe(false);
+		expect(createChat({ busy: true, agent: true, temporary: true }).usesBackendQueue()).toBe(false);
+	});
+});
 describe('file Ask common submission boundary', () => {
 	it('initializes temporary transport identity and preserves the composer draft and attachments', async () => {
 		const chat = createChat({ temporary: true });
@@ -194,6 +246,15 @@ describe('queued submission preflight recovery', () => {
 	});
 });
 
+it('shows a new side chat message through submitPrompt before awaiting chat creation', async () => {
+	const chat = createChat({ side: true });
+	await chat.submit('first question');
+	expect(chat.initChatHandler).not.toHaveBeenCalled();
+	expect(chat.submitted).toHaveBeenCalledWith(
+		expect.objectContaining({ text: 'first question', chatId: '' })
+	);
+});
+
 it('keeps ordinary pending uploads working when first-send initialization adopts a saved ID', async () => {
 	const chat = createChat();
 	chat.preparePending();
@@ -292,4 +353,17 @@ it('holds queue ownership while the confirmed submission is awaiting transport',
 	await Promise.all([submitting, duplicate]);
 	expect(chat.submitted).toHaveBeenCalledOnce();
 	expect(chat.state().queue).toHaveLength(0);
+});
+
+it('passes pending attachments to the new folder tab before creating any chat', async () => {
+	const chat = createChat({ folder: true });
+	chat.preparePending();
+	await chat.submit('Attach this in a new project chat');
+	expect(chat.initChatHandler).not.toHaveBeenCalled();
+	expect(chat.submitted).toHaveBeenCalledWith(
+		expect.objectContaining({
+			chatId: '',
+			attached: [expect.objectContaining({ status: 'pending' })]
+		})
+	);
 });

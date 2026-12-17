@@ -240,6 +240,7 @@ def test_uploaded_openclaw_package_without_gating_metadata_reaches_terminal_prep
             zipfile=zipfile,
             HTTPException=HTTPException,
         )
+        ns['asyncio'] = asyncio
         exec(compile(tree, str(path), 'exec'), ns)
         uploads = [
             UploadFile(io.BytesIO(markdown.encode()), filename='demo/SKILL.md'),

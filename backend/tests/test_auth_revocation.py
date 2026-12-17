@@ -3,6 +3,7 @@
 import ast
 import logging
 import sys
+import time
 from pathlib import Path
 from types import ModuleType, SimpleNamespace
 from unittest.mock import AsyncMock, Mock
@@ -35,7 +36,7 @@ def load_functions(path, names, namespace):
 @pytest.fixture(autouse=True)
 def persistent_auth(monkeypatch):
     module = ModuleType('open_webui.utils.mfa')
-    module.get_auth = AsyncMock(return_value=SimpleNamespace(session_stamp=None, mfa=None))
+    module.get_auth = AsyncMock(return_value=SimpleNamespace(session_stamp=None, mfa=None, active=True))
     module.get_mfa_config = AsyncMock(return_value=SimpleNamespace(ENABLE_MFA=False))
     module.is_mfa_required = lambda method, config: config.ENABLE_MFA
     monkeypatch.setitem(sys.modules, module.__name__, module)
@@ -44,7 +45,17 @@ def persistent_auth(monkeypatch):
 
 def auth_runtime(redis):
     decoded = {'id': 'user-1', 'jti': 'token-1', 'iat': 20}
+
+    async def auth_session(user_id, sid=None):
+        auth = await sys.modules['open_webui.utils.mfa'].get_auth(user_id)
+        session = await sys.modules['open_webui.models.auth_sessions'].AuthSessions.get(sid) if sid else None
+        return auth, SimpleNamespace(id=user_id), session
+
     ns = {
+        'Auths': SimpleNamespace(get_auth_user_session=auth_session),
+        'RedisClusterException': RedisError,
+        'time': time,
+        'ENABLE_OTEL': False,
         'HTTPException': HTTPException,
         'status': status,
         'RedisError': RedisError,
@@ -52,7 +63,7 @@ def auth_runtime(redis):
         'revocation_log': logging.getLogger('test.revocation'),
         'decode_token': lambda _: decoded,
     }
-    load_functions('utils/auth.py', {'is_valid_token', 'get_current_user'}, ns)
+    load_functions('utils/auth.py', {'get_token_user', 'is_valid_token', 'get_current_user'}, ns)
     request = SimpleNamespace(
         cookies={'token': 'synthetic-token', 'oauth_id_token': 'synthetic-oauth'},
         state=SimpleNamespace(),
@@ -75,7 +86,7 @@ async def test_redis_outage_rejects_with_retriable_http_error():
 async def test_temporary_auth_outage_does_not_delete_session_cookies():
     redis = SimpleNamespace(get=AsyncMock(side_effect=RedisError('unavailable')))
     ns, _, request = auth_runtime(redis)
-    ns['is_valid_token'] = AsyncMock(side_effect=HTTPException(503, 'Temporarily unavailable'))
+    ns['get_token_user'] = AsyncMock(side_effect=HTTPException(503, 'Temporarily unavailable'))
     response = Mock()
     with pytest.raises(HTTPException) as caught:
         await ns['get_current_user'](request, response, None, None)
@@ -107,7 +118,7 @@ async def test_terminal_auth_outage_closes_with_retry_code():
         'ENABLE_TOOL_SERVERS': True,
         'get_verified_user_by_token': AsyncMock(side_effect=HTTPException(503, 'Temporarily unavailable')),
     }
-    load_functions('routers/terminals.py', {'_resolve_terminal_access'}, ns)
+    load_functions('routers/machines.py', {'_resolve_terminal_access'}, ns)
     assert await ns['_resolve_terminal_access'](ws, 'terminal-1', 'synthetic') is None
     assert ws.close.call_args.kwargs['code'] == 1013
 

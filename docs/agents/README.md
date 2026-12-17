@@ -1,5 +1,9 @@
 # Working across agents, tools, and sessions
 
+## Integration handoff
+
+The current target is `f8e9e6cef585b4bb83029d717ac4bef47ddb2a28`. Compare both parents and reachable side branches against [the audit](../upstream/v0.14.0-fork-audit.md). Track uncommitted differences separately. Keep historical records immutable, verify the migration head, and carry unresolved evidence from [validation](../upstream/v0.14.0-validation.md) forward.
+
 [AGENTS.md](../../AGENTS.md) is the shared entry point. The frontend and backend have scoped guides;
 this document explains how to load them and transfer work. No particular model, plugin, account,
 or orchestration framework is required.
@@ -45,7 +49,7 @@ scoped guides, user-facing behavior in README, and commands in DEVELOPMENT.md. V
 explain why a difference exists and when it may be removed; historical plans do not authorize a
 new push, release, deployment, or change of product policy.
 
-For a complete comparison, start from the [dated fork audit](../upstream/v0.13.4-fork-audit.md) and
+For a complete comparison, start from the [dated fork audit](../upstream/v0.14.0-fork-audit.md) and
 recompute both the upstream-to-HEAD file diff and all reachable fork-only commits. Record the two
 exact revisions, shallow boundaries and uncommitted changes. First-parent logs miss merged side
 branches, and historical feature commits may now be upstream equivalents. Keep README's additions,

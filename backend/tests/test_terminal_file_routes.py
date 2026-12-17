@@ -77,9 +77,7 @@ def api(monkeypatch):
         'config': {'contexts': {'chat': {'context_id': 'chat_id'}}},
     }
     config = SimpleNamespace(
-        get=AsyncMock(
-            side_effect=lambda key, default=None: [connection] if key == 'terminal_server.connections' else default
-        )
+        get=AsyncMock(side_effect=lambda key, default=None: [connection] if key == 'machines.connections' else default)
     )
     # Bind the storage double to the real table API so deleted methods cannot
     # silently keep HTTP and WebSocket tests passing.
@@ -100,18 +98,21 @@ def api(monkeypatch):
         return SimpleNamespace(id='user-2' if identity == 'other' else 'user-1', role='user')
 
     async def get_terminal_connections(user):
-        return await config.get('terminal_server.connections', [])
+        return await config.get('machines.connections', [])
 
     def get_terminal_client(url, user_id, service='open_terminal', **kwargs):
         return aiohttp.ClientSession(**kwargs)
 
     for name, values in {
         'open_webui.config': {
-            'TERMINAL_PROXY_HEADERS': {'Content-Type': 'text/html', 'content-security-policy': 'unsafe'}
+            'MACHINE_PROXY_HEADERS': {'Content-Type': 'text/html', 'content-security-policy': 'unsafe'}
         },
         'open_webui.env': {
             'AIOHTTP_CLIENT_SESSION_SSL': True,
-            'AIOHTTP_CLIENT_TIMEOUT_TERMINAL': 5,
+            'DATA_DIR': BACKEND,
+            'DOCKER': False,
+            'UVICORN_WORKERS': 1,
+            'AIOHTTP_CLIENT_TIMEOUT_MACHINE': 5,
             'ENABLE_TOOL_SERVERS': True,
             'WEBUI_SECRET_KEY': SECRET,
         },
@@ -123,6 +124,7 @@ def api(monkeypatch):
         'open_webui.utils.access_control': {'has_connection_access': access, 'validate_access_grants': AsyncMock()},
         'open_webui.utils.auth': {
             'get_verified_user': verified,
+            'get_admin_user': verified,
             'decode_token': lambda token: None,
             'get_verified_user_by_token': AsyncMock(return_value=None),
         },
@@ -133,6 +135,7 @@ def api(monkeypatch):
         'open_webui.utils.tether': {
             'RelayInterrupted': type('RelayInterrupted', (RuntimeError,), {}),
             'get_terminal_connections': get_terminal_connections,
+            'get_machine_connections': get_terminal_connections,
             'get_terminal_client': get_terminal_client,
         },
     }.items():
@@ -157,11 +160,15 @@ def api(monkeypatch):
     exec(compile(ast.Module(body=functions, type_ignores=[]), '<header helpers>', 'exec'), headers_module.__dict__)
     monkeypatch.setitem(sys.modules, headers_module.__name__, headers_module)
     load('open_webui.utils.chat_id', 'utils/chat_id.py', monkeypatch)
+    load('open_webui.utils.machines', 'utils/machines/__init__.py', monkeypatch)
+    tunnel = ModuleType('open_webui.utils.machines.tunnel')
+    tunnel.get_tunnel = AsyncMock(return_value=None)
+    monkeypatch.setitem(sys.modules, tunnel.__name__, tunnel)
     load('open_webui.utils.terminals', 'utils/terminals.py', monkeypatch)
     policy = load('open_webui.utils.terminal_files', 'utils/terminal_files.py', monkeypatch)
     templates = load('open_webui.routers.templates', 'routers/templates.py', monkeypatch)
     preview = load('open_webui.routers.terminal_preview', 'routers/terminal_preview.py', monkeypatch)
-    router = load('terminal_router_test', 'routers/terminals.py', monkeypatch)
+    router = load('terminal_router_test', 'routers/machines.py', monkeypatch)
 
     # These transport tests exercise signed context, login and ACL revocation with a resolved
     # connection. The managed template catalog and actor/instance lookup are tested separately.
@@ -185,6 +192,7 @@ def api(monkeypatch):
 
     monkeypatch.setattr(router.aiohttp, 'ClientSession', lambda **kwargs: Session())
     app = FastAPI()
+    app.include_router(router.router, prefix='/api/v1/machines')
     app.include_router(router.router, prefix='/api/v1/terminals')
     client = TestClient(app)
 
@@ -231,7 +239,10 @@ def test_managed_connections_preview_tickets_and_generic_proxy_have_distinct_htt
 
 @pytest.mark.asyncio
 @pytest.mark.parametrize('root_path', ['', '/webui'])
-async def test_uvicorn_access_logs_hide_file_refs_while_downloads_and_images_remain_authorized(api, caplog, root_path):
+@pytest.mark.parametrize('api_name', ['machines', 'terminals'])
+async def test_uvicorn_access_logs_hide_file_refs_while_downloads_and_images_remain_authorized(
+    api, caplog, root_path, api_name
+):
     import asyncio
     import logging
     import socket
@@ -249,6 +260,10 @@ async def test_uvicorn_access_logs_hide_file_refs_while_downloads_and_images_rem
 
     api.app.add_middleware(PreviewHostMiddleware, settings=AsyncMock(return_value={}))
     urls = api.urls('/work/image.svg')
+    urls = {
+        key: value.replace('/api/v1/machines/', f'/api/v1/{api_name}/') if isinstance(value, str) else value
+        for key, value in urls.items()
+    }
     ref = urlsplit(urls['download_url']).query.split('=', 1)[1]
     svg = b'<svg xmlns="http://www.w3.org/2000/svg"><rect/></svg>'
     logger = logging.getLogger('uvicorn.access')
@@ -689,7 +704,7 @@ async def test_open_websocket_rechecks_chat_access_after_revocation(api):
     user = SimpleNamespace(id='user-1', role='user')
     api.chats.get_accessible_chat_by_id.side_effect = [object(), None]
     socket = SimpleNamespace(close=AsyncMock(), headers={}, query_params={})
-    source = ast.parse((BACKEND / 'routers/terminals.py').read_text(encoding='utf-8'))
+    source = ast.parse((BACKEND / 'routers/machines.py').read_text(encoding='utf-8'))
     watcher = next(
         node for node in ast.walk(source) if isinstance(node, ast.AsyncFunctionDef) and node.name == '_watch_access'
     )

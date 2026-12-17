@@ -1,5 +1,5 @@
 import { afterEach, expect, it, vi } from 'vitest';
-import { stopTask, stopTasksByChatId } from './index';
+import { cancelRun, cancelRunsByChatId } from './index';
 import { generateOpenAIChatCompletion } from './openai';
 afterEach(() => {
 	vi.unstubAllGlobals();
@@ -7,8 +7,8 @@ afterEach(() => {
 it('sends epoch verification on both temporary stop endpoints', async () => {
 	const fetcher: any = vi.fn(async () => Response.json({ status: true }));
 	vi.stubGlobal('fetch', fetcher);
-	await stopTask('token', 'task', { id: 'scope', epoch: 'epoch' });
-	await stopTasksByChatId('token', 'temporary:scope', { id: 'scope', epoch: 'epoch' });
+	await cancelRun('token', 'task', { id: 'scope', epoch: 'epoch' });
+	await cancelRunsByChatId('token', 'temporary:scope', { id: 'scope', epoch: 'epoch' });
 	for (const [, options] of fetcher.mock.calls)
 		expect(options.headers).toMatchObject({
 			'X-Temporary-Context-Id': 'scope',

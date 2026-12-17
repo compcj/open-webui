@@ -1,6 +1,9 @@
 """Run native agent turns with terminal attachments and saved conversation state."""
 
 import asyncio
+import base64
+import mimetypes
+import secrets
 import copy
 import hashlib
 import logging
@@ -12,7 +15,8 @@ from open_webui.tasks import tasks as local_tasks
 from open_webui.models.config import Config
 from open_webui.utils.misc import get_message_list
 from open_webui.utils.chat_id import is_saved_chat_id
-from open_webui.utils.terminals import get_terminal_json, upload_files_to_terminal
+from open_webui.utils.machines import machine_id_of, get_machine_file, get_machine_json, upload_files_to_machine
+from open_webui.utils.machines.tunnel import get_tunnel
 
 from .session import branch_digest, get_resume_point
 from .output import Output
@@ -40,6 +44,47 @@ PROVIDERS = {
 
 # Providers that can continue their native conversation from an earlier turn.
 RESUMABLE_AT = {'codex', 'claude-code'}
+
+
+IMAGE_TYPES = {'image/gif', 'image/jpeg', 'image/png', 'image/webp'}
+MAX_IMAGE_BYTES = 10 * 1024 * 1024
+
+
+async def steer_queued_messages(output, transport):
+    """Claim one immutable text message at a time, without changing the executing reply."""
+    metadata = output.metadata
+    identity = metadata['chat_id'], metadata['message_id'], output.user.id, metadata['task_id']
+    while True:
+        await asyncio.sleep(0.5)
+        if not output.can_steer():
+            continue
+        await transport.authorize_input()
+        message = await Chats.claim_agent_steering(*identity)
+        if not message:
+            continue
+        # From the durable claim onwards even a lost acknowledgement cannot cause a resend.
+        status = 'uncertain'
+        try:
+            async with asyncio.timeout(120):
+                await output.steer(message['content'])
+            status = 'delivered'
+        except Exception as exc:
+            log.warning('Agent steering unconfirmed (%s)', type(exc).__name__)
+            return
+        finally:
+
+            async def settle():
+                if await Chats.settle_agent_steering(*identity, message['id'], status) and output.emitter:
+                    await output.emitter(
+                        {'type': 'chat:message:steering', 'data': {'id': message['id'], 'status': status}}
+                    )
+
+            settlement = asyncio.create_task(settle())
+            try:
+                await asyncio.shield(settlement)
+            except asyncio.CancelledError:
+                await settlement
+                raise
 
 
 def provider_runner(provider):
@@ -159,7 +204,10 @@ async def run(request, form_data, user, metadata, model):
         raise ValueError('Agent conversations require a saved chat')
     if metadata.get('assistant_message_id'):
         raise ValueError('Continue an agent conversation with a new message')
-    agent = model['agent']
+    selector = machine_id_of(model['agent'])
+    if not selector or machine_id_of(metadata) not in (None, selector):
+        raise ValueError('The selected machine does not match this agent')
+    agent = {**model['agent'], 'machine_id': selector, 'terminal_id': selector}
     run_provider = provider_runner(agent['provider'])
     if run_provider is None:
         raise ValueError('Unsupported terminal agent')
@@ -185,12 +233,12 @@ async def run(request, form_data, user, metadata, model):
     )
     selected_cwd = (chat.chat or {}).get('working_directory')
     if previous and (
-        any(previous[key] != agent[key] for key in ('terminal_id', 'provider'))
+        any(previous[key] != agent[key] for key in ('terminal_id', 'provider', 'model'))
         or selected_cwd
         and selected_cwd != previous['cwd']
     ):
         previous = None
-    metadata['terminal_id'] = agent['terminal_id']
+    metadata['machine_id'] = metadata['terminal_id'] = selector
     transport = await TerminalTransport.resolve(request, user, metadata)
     terminal_identity = hashlib.sha256(transport.url.encode()).hexdigest()
     terminal_instance = transport.terminal_instance
@@ -205,9 +253,14 @@ async def run(request, form_data, user, metadata, model):
     if fork and (agent['provider'] not in RESUMABLE_AT or not previous.get('turn')):
         previous, fork = None, False
     resume_at = previous['turn'] if fork else None
-    cwd = (previous or {}).get('cwd') or selected_cwd or metadata.get('initial_terminal_cwd')
+    cwd = (
+        (previous or {}).get('cwd')
+        or selected_cwd
+        or metadata.get('initial_machine_cwd')
+        or metadata.get('initial_terminal_cwd')
+    )
     if not cwd:
-        directory = await get_terminal_json(request, user, metadata, '/files/cwd')
+        directory = await get_machine_json(request, user, metadata, '/files/cwd')
         cwd = (directory or {}).get('cwd')
     if not isinstance(cwd, str) or not cwd:
         raise ValueError('Agent working directory is unavailable')
@@ -252,6 +305,7 @@ async def run(request, form_data, user, metadata, model):
     if not await Chats.claim_agent_execution(metadata['chat_id'], metadata['message_id'], execution):
         raise ValueError('This chat has an unfinished agent operation; confirm its completion before starting another')
     succeeded = False
+    steering = turn = tunnel = None
     try:
         messages = form_data.get('messages') or []
         user_message = copy.deepcopy(current)
@@ -263,15 +317,15 @@ async def run(request, form_data, user, metadata, model):
         ]
         if uploads:
             await transport.authorize_input()
-            await upload_files_to_terminal(
+            await upload_files_to_machine(
                 request, user, uploads, metadata, {}, directory=cwd, authorize=transport.authorize_upload
             )
-        if any(f.get('terminal_error') or not f.get('terminal_path') for f in uploads):
+        if any(f.get('machine_error') or not f.get('machine_path') for f in uploads):
             raise ValueError('An attachment could not be uploaded to the agent environment')
-        paths = [f['terminal_path'] for f in uploads]
+        paths = [f['machine_path'] for f in uploads]
         for file in files:
             if file.get('type') == 'filesystem':
-                if file.get('terminal_id') != agent['terminal_id']:
+                if machine_id_of(file) != agent['terminal_id']:
                     raise ValueError('Attachment belongs to another terminal')
                 await transport.authorize_input()
                 paths.append(file['path'])
@@ -328,6 +382,17 @@ async def run(request, form_data, user, metadata, model):
                 url = image.get('url') if isinstance(image, dict) else image
                 if isinstance(url, str) and url.startswith('data:image/') and url not in images:
                     images.append(url)
+        remaining = MAX_IMAGE_BYTES
+        for path in paths:
+            image_type = mimetypes.guess_type(path)[0]
+            if image_type in IMAGE_TYPES and remaining:
+                data = await get_machine_file(
+                    request, user, metadata, path, max_bytes=MAX_IMAGE_BYTES, authorize=transport.authorize_upload
+                )
+                if len(data) <= remaining:
+                    remaining -= len(data)
+                    images.append(f'data:{image_type};base64,{base64.b64encode(data).decode()}')
+        images = list(dict.fromkeys(images))
         instructions = '\n\n'.join(text(m.get('content')) for m in messages if m.get('role') == 'system')
         options = {
             'request_id': metadata['message_id'],
@@ -339,6 +404,23 @@ async def run(request, form_data, user, metadata, model):
             'instructions': instructions,
             'approval_mode': 'ask' if mode == 'auto' and not output.native_auto else mode,
         }
+        tunnel = await get_tunnel(request, user, metadata)
+        if tunnel:
+            from open_webui.routers.mcp import turns
+
+            turn = secrets.token_urlsafe(32)
+            turns[turn] = {
+                'user_id': user.id,
+                'metadata': metadata,
+                'model': model,
+                'tunnel': tunnel.id,
+                'output': output,
+                'transport': transport,
+                'calls': {},
+                'active': set(),
+            }
+            options['tunnel'] = tunnel.id
+            options['mcp_servers'] = [{'name': 'open-webui', 'path': f'/api/v1/mcp?turn={turn}'}]
         session = await transport.start(agent['provider'], options)
         if not await Chats.update_agent_execution(
             metadata['chat_id'],
@@ -363,12 +445,20 @@ async def run(request, form_data, user, metadata, model):
             # An older Open Terminal would resume the latest turn of the original conversation instead.
             raise ValueError('Update Open Terminal to regenerate or edit earlier messages in this chat')
         extra = {'auth_method': 'cursor_login'} if agent['provider'] == 'cursor' else {}
+        if metadata.get('steering_task') and agent['provider'] in RESUMABLE_AT:
+            steering = asyncio.create_task(steer_queued_messages(output, transport))
         await run_provider(
             transport,
             output,
             prompt,
             images,
-            {**options, 'resume_state': previous or {}, 'params': form_data.get('params') or {}},
+            {
+                **options,
+                'resume_state': previous or {},
+                'params': form_data.get('params') or {},
+                'open_webui_url': tunnel and tunnel.url,
+                'open_webui_token': tunnel and tunnel.token,
+            },
             **extra,
         )
         succeeded = True
@@ -379,7 +469,20 @@ async def run(request, form_data, user, metadata, model):
                 raise
         # Cleanup publishes the incomplete reply for a capacity or recovery stop.
     finally:
-        await confirm_remote_completion(transport, output, metadata, succeeded=succeeded)
+        try:
+            if turn:
+                context = turns.pop(turn)
+                for task in list(context['active']):
+                    task.cancel()
+                await asyncio.gather(*context['active'], return_exceptions=True)
+            if steering:
+                if not steering.done():
+                    # Let a provider's final acknowledgement wake its waiting steering call.
+                    await asyncio.sleep(0)
+                    steering.cancel()
+                await asyncio.gather(steering, return_exceptions=True)
+        finally:
+            await confirm_remote_completion(transport, output, metadata, succeeded=succeeded)
     return {'status': True, 'chat_id': metadata['chat_id']}
 
 

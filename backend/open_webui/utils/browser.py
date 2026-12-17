@@ -5,7 +5,7 @@ from urllib.parse import urlsplit
 
 
 def register_browser_open_tab(tools, metadata, event_call):
-    terminal_id = metadata.get('terminal_id')
+    terminal_id = metadata.get('machine_id', metadata.get('terminal_id'))
     if (
         not terminal_id
         or not event_call
@@ -13,7 +13,10 @@ def register_browser_open_tab(tools, metadata, event_call):
         or not metadata.get('chat_id')
         or metadata.get('internal')
         or metadata.get('automation_id')
-        or (metadata.get('features') or {}).get('terminal_browser_tab') is not True
+        or (metadata.get('features') or {}).get(
+            'machine_browser_tab', (metadata.get('features') or {}).get('terminal_browser_tab')
+        )
+        is not True
         or 'browser_open_tab' in tools
     ):
         return
@@ -21,8 +24,13 @@ def register_browser_open_tab(tools, metadata, event_call):
     def on_selected_terminal(name):
         tool = tools.get(name) or {}
         server = tool.get('server') or {}
-        return (tool.get('type') == 'terminal' and tool.get('tool_id') == f'terminal:{terminal_id}') or (
-            tool.get('direct') and server.get('is_terminal') is True and server.get('url') == terminal_id
+        return (
+            tool.get('type') == 'terminal'
+            and tool.get('tool_id') in (f'machine:{terminal_id}', f'terminal:{terminal_id}')
+        ) or (
+            tool.get('direct')
+            and server.get('is_machine', server.get('is_terminal')) is True
+            and server.get('url') == terminal_id
         )
 
     if not on_selected_terminal('browser_action'):
@@ -32,7 +40,11 @@ def register_browser_open_tab(tools, metadata, event_call):
         result = await event_call(
             {
                 'type': 'request:open_browser_tab',
-                'data': {'terminal_id': terminal_id, 'session_id': metadata['session_id']},
+                'data': {
+                    **({'machine_id': terminal_id} if 'machine_id' in metadata else {}),
+                    'terminal_id': terminal_id,
+                    'session_id': metadata['session_id'],
+                },
             }
         )
         if isinstance(result, dict) and result.get('status') == 'unavailable':
@@ -50,7 +62,7 @@ def register_browser_open_tab(tools, metadata, event_call):
 
     tools['browser_open_tab'] = {
         'type': 'terminal',
-        'tool_id': f'terminal:{terminal_id}',
+        'tool_id': tools['browser_action'].get('tool_id') or f'machine:{terminal_id}',
         'callable': open_tab,
         'spec': {
             'name': 'browser_open_tab',

@@ -181,7 +181,9 @@ export const createNewChat = async (
 	chat: object,
 	folderId: string | null,
 	variables: object | null = null,
-	creation?: { key: string; temporaryContext?: { id: string; epoch: string; revision: number } }
+	creation?: { key: string; temporaryContext?: { id: string; epoch: string; revision: number } },
+	// The task the chat is started from; it must be in the same folder.
+	taskId: string | null = null
 ) => {
 	let error = null;
 
@@ -203,7 +205,8 @@ export const createNewChat = async (
 		body: JSON.stringify({
 			chat: chat,
 			...(variables !== null ? { variables } : {}),
-			folder_id: folderId ?? null
+			folder_id: folderId ?? null,
+			...(taskId ? { task_id: taskId } : {})
 		})
 	})
 		.then(async (res) => {
@@ -322,13 +325,30 @@ export const getChatList = async (
 	token: string = '',
 	page: number | null = null,
 	include_pinned: boolean = false,
-	include_folders: boolean = false
+	include_folders: boolean = false,
+	view: {
+		sortBy?: 'updated_at' | 'created_at';
+		status?: 'active' | 'archived' | 'all';
+		limit?: number;
+	} = {}
 ) => {
 	let error = null;
 	const searchParams = new URLSearchParams();
 
 	if (page !== null) {
 		searchParams.append('page', `${page}`);
+	}
+
+	if (view.limit) {
+		searchParams.append('limit', `${view.limit}`);
+	}
+
+	if (view.sortBy) {
+		searchParams.append('sort_by', view.sortBy);
+	}
+
+	if (view.status) {
+		searchParams.append('status', view.status);
 	}
 
 	if (include_folders) {
@@ -368,9 +388,10 @@ export const getChatList = async (
 		return [];
 	}
 
+	// Date headings follow the date the list is sorted by.
 	return res.map((chat) => ({
 		...chat,
-		time_range: getTimeRange(chat.updated_at)
+		time_range: getTimeRange(view.sortBy === 'created_at' ? chat.created_at : chat.updated_at)
 	}));
 };
 
@@ -1479,6 +1500,23 @@ export const updateChatParams = async (
 	return res.json();
 };
 
+export const addChatMessagesById = async (
+	token: string,
+	id: string,
+	messages: Record<string, unknown>
+) => {
+	const res = await fetch(`${WEBUI_API_BASE_URL}/chats/${id}/messages`, {
+		method: 'POST',
+		headers: {
+			'Content-Type': 'application/json',
+			...(token && { authorization: `Bearer ${token}` })
+		},
+		body: JSON.stringify({ messages })
+	});
+	if (!res.ok) throw getErrorDetail(await res.json());
+	return res.json();
+};
+
 export const compactChatById = async (
 	token: string,
 	id: string,
@@ -1587,6 +1625,26 @@ export const resolveChatMessageToolCall = async (
 	}
 
 	return res;
+};
+
+export type ChatChild = {
+	id: string;
+	title: string;
+	type: 'subagent' | 'timer';
+	status: 'waiting' | 'running' | 'scheduled' | 'done';
+	created_at: number;
+	due_at: number | null;
+};
+
+export const getChatChildren = async (token: string, id: string): Promise<ChatChild[]> => {
+	const res = await fetch(`${WEBUI_API_BASE_URL}/chats/${id}/children`, {
+		headers: {
+			Accept: 'application/json',
+			authorization: `Bearer ${token}`
+		}
+	});
+	if (!res.ok) throw getErrorDetail(await res.json());
+	return res.json();
 };
 
 export const deleteChatById = async (token: string, id: string) => {

@@ -1,5 +1,10 @@
 import { describe, expect, it } from 'vitest';
-import { getCitations, getCitationSourceTitles } from './citations';
+import {
+	getCarriedSources,
+	getCitationPreview,
+	getCitations,
+	getCitationSourceTitles
+} from './citations';
 
 const search = (...urls: string[]) => ({
 	source: { id: 'search_web', name: 'search_web' },
@@ -96,5 +101,40 @@ describe('external knowledge citation titles', () => {
 		expect(citation.source.name).toBe('Knowledge title');
 		expect(citation.source.url).toBe('https://example.test/knowledge');
 		expect(getCitationSourceTitles(sources)).toEqual(['Knowledge title']);
+	});
+});
+
+describe('saved branch citations', () => {
+	it('carries paragraph offsets and page metadata only from the active branch', () => {
+		const source = {
+			source: { id: 'guide' },
+			document: ['A paragraph in a PDF'],
+			metadata: [{ page: 2 }],
+			paragraphs: [[{ id: 4, start: 2, end: 11 }]],
+			citation_ids: [8]
+		};
+		const messages = {
+			parent: { sources: [source] },
+			sibling: { sources: [{ ...source, citation_ids: [9] }] }
+		};
+		const original = structuredClone(messages);
+		const carried = getCarriedSources(messages, {
+			parentId: 'parent',
+			content: 'One paragraph [8#4] and an unavailable source [9]'
+		});
+		expect(carried).toHaveLength(1);
+		const [citation] = getCitations(carried);
+		expect(citation.number).toBe(8);
+		expect(getCitationPreview(citation, [4])).toMatchObject({ page: 3, passage: 'paragraph' });
+		expect(messages).toEqual(original);
+	});
+	it('keeps legacy numbering local and does not replace a current saved source', () => {
+		const current = search('https://example.test/one', 'https://example.test/two');
+		expect(getCitations([current]).map((c) => c.number)).toEqual([1, 2]);
+		const sources = [{ ...current, citation_ids: [7, 3] }];
+		expect(getCitations(sources).map((c) => c.number)).toEqual([7, 3]);
+		expect(
+			getCarriedSources({ parent: { sources } }, { parentId: 'parent', content: '[7, 3]', sources })
+		).toEqual([]);
 	});
 });

@@ -25,6 +25,7 @@ from fastapi import HTTPException, Request
 from langchain_core.utils.function_calling import (
     convert_to_openai_function as convert_pydantic_model_to_openai_function_spec,
 )
+from open_webui.utils.machines import is_machine_ref, machine_id_of
 from open_webui.config import BYPASS_ADMIN_ACCESS_CONTROL
 from open_webui.env import (
     AIOHTTP_CLIENT_ALLOW_REDIRECTS,
@@ -43,23 +44,15 @@ from open_webui.env import (
 )
 from open_webui.models.access_grants import AccessGrants
 from open_webui.models.config import Config
+from open_webui.models.files import Files
 from open_webui.models.groups import Groups
 from open_webui.models.tools import Tools
-from open_webui.models.users import UserModel
+from open_webui.models.users import UserModel, Users
 from open_webui.tools.builtin import (
-    add_memory,
     ask_user,
-    calculate_timestamp,
-    create_automation,
-    create_calendar_event,
-    create_tasks,
     create_tool,
     delegate_task,
-    delete_automation,
-    delete_calendar_event,
-    delete_memory,
     display_file,
-    edit_image,
     execute_code,
     fetch_url,
     generate_image,
@@ -67,25 +60,30 @@ from open_webui.tools.builtin import (
     get_current_timestamp,
     grep_chat_files,
     grep_knowledge_files,
+    list_knowledge_bases,
     import_knowledge_url,
     import_knowledge_terminal_file,
     kb_exec,
     list_automations,
+    list_calendars,
     list_chat_files,
     list_knowledge,
-    list_knowledge_bases,
     list_memories,
     list_memory_paths,
+    manage_automation,
+    manage_calendar_event,
+    manage_model,
+    manage_task,
     notify,
     query_chat_files,
     query_knowledge_bases,
     query_knowledge_files,
     read_memory_path,
     read_tool_result,
-    replace_memory_content,
-    replace_note_content,
     replace_knowledge_file_content,
+    view_knowledge_file,
     render_visualization,
+    run_program,
     search_calendar_events,
     search_channel_messages,
     search_channels,
@@ -94,30 +92,28 @@ from open_webui.tools.builtin import (
     search_knowledge_files,
     search_memories,
     search_notes,
+    search_tasks,
     search_users,
     search_web,
+    send_message,
     timer,
-    toggle_automation,
-    update_automation,
-    update_calendar_event,
     update_memory,
-    update_task,
     view_channel_message,
-    view_channel_thread,
     view_chat,
     view_file,
-    view_knowledge_file,
     view_note,
     view_skill,
     read_skill_file,
     grep_skill_files,
     create_skill,
     update_skill_files,
-    write_note,
     write_knowledge_file,
+    manage_note,
+    write_todos,
 )
 from open_webui.tools.visualizations import DEFAULT_VISUALIZATION_PROMPT_TEMPLATE
-from open_webui.utils.access_control import has_access, has_connection_access, has_permission
+from open_webui.utils.access_control import get_permissions, has_access, has_connection_access
+from open_webui.utils.access_control.files import has_access_to_file
 from open_webui.utils.chat_id import is_saved_chat_id, is_temporary_chat_id
 from open_webui.utils.headers import (
     bearer_auth_header,
@@ -136,8 +132,9 @@ from open_webui.utils.plugin import (
     get_tools_cache,
     load_tool_module_by_id,
     set_tool_module_in_cache,
+    sync_tool_sandbox_engine,
 )
-from open_webui.utils.tether import RelayInterrupted, get_tether_connections, get_terminal_client
+from open_webui.utils.tether import RelayInterrupted, get_tether_connections
 from open_webui.utils.terminals import (
     TERMINAL_CONTEXT_HEADER,
     terminal_headers,
@@ -147,6 +144,11 @@ from open_webui.utils.terminals import (
     has_connection_write_access,
     get_terminal_server_url,
 )
+from open_webui.utils.machines import (
+    get_machine_client,
+    get_machine_url,
+)
+from open_webui.utils.valves import decrypt_valves
 from open_webui.utils.tool_features import knowledge_write_context, memory_enabled, scope_attachment_tool
 from open_webui.utils.voice_avatar import avatar_animation_tools
 from pydantic import BaseModel, Field, create_model
@@ -161,6 +163,7 @@ async def build_tool_server_headers(
     user,
     server_id: str = '',
     metadata: dict | None = None,
+    refresh: bool = False,
 ) -> tuple[dict, dict]:
     """Build auth headers and cookies for a tool server connection.
 
@@ -184,13 +187,13 @@ async def build_tool_server_headers(
         oauth_token = await get_system_oauth_token(request, user)
         if oauth_token:
             headers.update(bearer_auth_header(oauth_token.get('access_token', '')))
-    elif auth_type in ('oauth_2.1', 'oauth_2.1_static'):
+    elif auth_type in ('oauth_2.1', 'oauth_2.1_static', 'oauth_2.1_cimd'):
         try:
             splits = server_id.split(':')
             oauth_server_id = splits[-1] if len(splits) > 1 else server_id
             connection_type = connection.get('type', 'openapi')
             oauth_token = await request.app.state.oauth_client_manager.get_oauth_token(
-                user.id, f'{connection_type}:{oauth_server_id}'
+                user.id, f'{connection_type}:{oauth_server_id}', force_refresh=refresh
             )
             if oauth_token:
                 headers.update(bearer_auth_header(oauth_token.get('access_token', '')))
@@ -266,17 +269,24 @@ async def connect_mcp_server(
 
     metadata = extra_params.get('__metadata__', {})
 
-    async def get_headers():
+    async def get_headers(refresh=False):
         headers, _ = await build_tool_server_headers(
-            mcp_server_connection, request, user, server_id=server_id, metadata=metadata
+            mcp_server_connection, request, user, server_id=server_id, metadata=metadata, refresh=refresh
         )
         return headers
 
-    auth = OAuthTokenAuth(get_headers) if mcp_server_connection.get('auth_type') == 'system_oauth' else None
-    headers = {} if auth else await get_headers()
-
-    if mcp_server_connection.get('auth_type') in ('oauth_2.1', 'oauth_2.1_static') and not headers.get('Authorization'):
+    auth_type = mcp_server_connection.get('auth_type')
+    if auth_type in ('oauth_2.1', 'oauth_2.1_static', 'oauth_2.1_cimd') and not (await get_headers()).get(
+        'Authorization'
+    ):
         raise HTTPException(status_code=401, detail='Auth required')
+
+    auth = (
+        OAuthTokenAuth(get_headers)
+        if auth_type in ('system_oauth', 'oauth_2.1', 'oauth_2.1_static', 'oauth_2.1_cimd')
+        else None
+    )
+    headers = {} if auth else await get_headers()
 
     client = MCPClient(
         event_caller=extra_params.get('__event_call__') if metadata.get('session_id') else None,
@@ -418,13 +428,40 @@ async def get_tools(request: Request, tool_ids: list[str], user: UserModel, extr
         return {}
 
     tools_dict = {}
+    await sync_tool_sandbox_engine(request)
+
+    bypass_access_control = user.role == 'admin' and BYPASS_ADMIN_ACCESS_CONTROL
 
     # Get user's group memberships for access control checks
-    user_group_ids = {group.id for group in await Groups.get_groups_by_member_id(user.id, include_inherited=True)}
+    user_group_ids = (
+        set()
+        if bypass_access_control
+        else {group.id for group in await Groups.get_groups_by_member_id(user.id, include_inherited=True)}
+    )
 
     # Batch-fetch all DB tools in one query instead of one per tool_id
     local_tool_ids = [tool_id for tool_id in tool_ids if not tool_id.startswith('server:')]
     tool_models = await Tools.get_tools_by_ids(local_tool_ids) if local_tool_ids else {}
+    granted_tool_ids = (
+        set()
+        if bypass_access_control
+        else await AccessGrants.get_accessible_resource_ids(
+            user_id=user.id,
+            resource_type='tool',
+            resource_ids=[tool.id for tool in tool_models.values() if tool.is_active and tool.user_id != user.id],
+            permission='read',
+            user_group_ids=user_group_ids,
+        )
+    )
+    accessible_tool_ids = {
+        tool.id
+        for tool in tool_models.values()
+        if tool.is_active and (bypass_access_control or tool.user_id == user.id or tool.id in granted_tool_ids)
+    }
+    valves_by_id: dict[str, dict] | None = None
+    user_valves_by_id: dict | None = None
+    tool_servers: list[dict] | None = None
+    connections: list[dict] | None = None
 
     for tool_id in tool_ids:
         tool = tool_models.get(tool_id)
@@ -432,17 +469,7 @@ async def get_tools(request: Request, tool_ids: list[str], user: UserModel, extr
             if not tool.is_active:
                 continue
             # Check access control for local tools
-            if (
-                not (user.role == 'admin' and BYPASS_ADMIN_ACCESS_CONTROL)
-                and tool.user_id != user.id
-                and not await AccessGrants.has_access(
-                    user_id=user.id,
-                    resource_type='tool',
-                    resource_id=tool.id,
-                    permission='read',
-                    user_group_ids=user_group_ids,
-                )
-            ):
+            if tool.id not in accessible_tool_ids:
                 log.warning(f'Access denied to tool {tool_id} for user {user.id}')
                 continue
 
@@ -450,7 +477,11 @@ async def get_tools(request: Request, tool_ids: list[str], user: UserModel, extr
             tool_contents_cache = get_tool_contents_cache(request)
             module = tools_cache.get(tool_id)
             if module is None or tool_contents_cache.get(tool_id) != tool.content:
-                module, _, source_module = await load_tool_module_by_id(tool_id, content=tool.content)
+                try:
+                    module, _, source_module = await load_tool_module_by_id(tool_id, content=tool.content)
+                except Exception:
+                    await Tools.update_tool_by_id(tool_id, {'is_active': False})
+                    raise
                 set_tool_module_in_cache(request, tool_id, tool.content, module, source_module)
 
             __user__ = {
@@ -459,11 +490,17 @@ async def get_tools(request: Request, tool_ids: list[str], user: UserModel, extr
 
             # Set valves for the tool
             if hasattr(module, 'valves') and hasattr(module, 'Valves'):
-                valves = await Tools.get_tool_valves_by_id(tool_id) or {}
+                if valves_by_id is None:
+                    valves_by_id = await Tools.get_tool_valves_by_ids(list(accessible_tool_ids))
+                valves = valves_by_id.get(tool_id) or {}
                 module.valves = module.Valves(**valves)
             if hasattr(module, 'UserValves'):
+                if user_valves_by_id is None:
+                    current = await Users.get_user_by_id(user.id)
+                    user_settings = current.settings.model_dump() if current and current.settings else {}
+                    user_valves_by_id = (user_settings.get('tools') or {}).get('valves') or {}
                 __user__['valves'] = module.UserValves(  # type: ignore
-                    **await Tools.get_user_valves_by_id_and_user_id(tool_id, user.id)
+                    **decrypt_valves(user_valves_by_id.get(tool_id))
                 )
 
             for spec in tool.specs:
@@ -541,8 +578,10 @@ async def get_tools(request: Request, tool_ids: list[str], user: UserModel, extr
                         continue
                     tool_server_data, tool_server_connection = loaded
                 elif type == 'openapi':
+                    if tool_servers is None:
+                        tool_servers = await get_tool_servers(request)
                     tool_server_data = None
-                    for server in await get_tool_servers(request):
+                    for server in tool_servers:
                         if server['id'] == server_id:
                             tool_server_data = server
                             break
@@ -552,7 +591,8 @@ async def get_tools(request: Request, tool_ids: list[str], user: UserModel, extr
                         continue
 
                     tool_server_idx = tool_server_data.get('idx', 0)
-                    connections = await Config.get('tool_server.connections', [])
+                    if connections is None:
+                        connections = await Config.get('tool_server.connections', []) or []
                     if tool_server_idx >= len(connections):
                         log.warning(
                             f'Tool server index {tool_server_idx} out of range '
@@ -624,7 +664,7 @@ async def get_tools(request: Request, tool_ids: list[str], user: UserModel, extr
                     while function_name in tools_dict:
                         log.warning(f'Tool {function_name} already exists in another tools!')
                         # Prepend server ID to function name
-                        function_name = f'{server_id}_{function_name}'
+                        function_name = re.sub(r'[^a-zA-Z0-9_-]', '_', f'{server_id}_{function_name}')
 
                     tool_dict['spec'] = {**tool_dict['spec'], 'name': function_name}
                     tools_dict[function_name] = tool_dict
@@ -640,7 +680,7 @@ def is_file_context_enabled(model: dict, metadata: dict) -> bool:
     )
 
 
-def get_attached_knowledge(model: dict, metadata: dict) -> list[dict]:
+async def get_attached_knowledge(model: dict, metadata: dict, user: UserModel) -> list[dict]:
     model_meta = model.get('info', {}).get('meta', {})
     knowledge = []
     seen = set()
@@ -674,6 +714,22 @@ def get_attached_knowledge(model: dict, metadata: dict) -> list[dict]:
                 }
             )
             seen.add(key)
+
+    if user.role != 'admin':
+        file_owner_ids = await Files.get_owner_ids_by_file_ids(
+            [item['id'] for item in knowledge if item['type'] == 'file' and item['source'] == 'model']
+        )
+        knowledge = [
+            item
+            for item in knowledge
+            if item['type'] != 'file'
+            or item['source'] != 'model'
+            or (
+                file_owner_ids.get(item['id'])
+                and file_owner_ids.get(item['id']) == model.get('info', {}).get('user_id')
+            )
+            or await has_access_to_file(item['id'], 'read', user)
+        ]
 
     return knowledge
 
@@ -741,30 +797,29 @@ async def get_builtin_tools(
         'notes.enable',
         'channels.enable',
         'automations.enable',
+        'tasks.enable',
+        'folders.enable',
         'calendar.enable',
         'ui.enable_user_webhooks',
         'subagents.enable',
-        'subagents.background_enabled',
         'chat.visualizations.prompt_template',
+        'chat.programmatic_tool_calling.enable',
+        'user.permissions',
     )
 
-    async def has_user_permission(feature_key: str) -> bool:
+    user_permissions: dict | None = None
+
+    async def has_user_permission(permission_key: str) -> bool:
+        nonlocal user_permissions
         if user.get('role') == 'admin':
             return True
-        return await has_permission(
-            user.get('id', ''),
-            f'features.{feature_key}',
-            await Config.get('user.permissions'),
-        )
+        if user_permissions is None:
+            user_permissions = await get_permissions(user.get('id', ''), config.get('user.permissions'))
+        section, key = permission_key.split('.', 1) if '.' in permission_key else ('features', permission_key)
+        return bool(user_permissions.get(section, {}).get(key))
 
     async def has_user_chat_permission(permission_key: str) -> bool:
-        if user.get('role') == 'admin':
-            return True
-        return await has_permission(
-            user.get('id', ''),
-            f'chat.{permission_key}',
-            await Config.get('user.permissions'),
-        )
+        return await has_user_permission(f'chat.{permission_key}')
 
     gestures = (model.get('info', {}).get('meta', {}).get('voice_avatar') or {}).get('gestures', [])
     event_call = extra_params.get('__event_call__')
@@ -806,9 +861,9 @@ async def get_builtin_tools(
 
     # Time utilities - available for date calculations
     if is_builtin_tool_enabled('time'):
-        builtin_functions.extend([get_current_timestamp, calculate_timestamp])
+        builtin_functions.append(get_current_timestamp)
 
-    if is_builtin_tool_enabled('user_input', True):
+    if is_builtin_tool_enabled('user_input', True) and getattr(request.state, 'subagent', False) is not True:
         builtin_functions.append(ask_user)
 
     if reader_enabled:
@@ -834,7 +889,7 @@ async def get_builtin_tools(
     # Knowledge base tools - conditional injection based on model knowledge
     # If model has attached knowledge (any type), only provide query_knowledge_files
     # Otherwise, provide all KB browsing tools
-    model_knowledge = get_attached_knowledge(model, metadata)
+    model_knowledge = await get_attached_knowledge(model, metadata, UserModel(**user))
     write_context = knowledge_write_context(features, model, metadata)
     write_context['terminal_enabled'] = bool(
         (model.get('info', {}).get('meta', {}).get('capabilities') or {}).get('terminal', True)
@@ -880,19 +935,18 @@ async def get_builtin_tools(
 
             knowledge_types = {item.get('type') for item in model_knowledge}
             if 'file' in knowledge_types or 'collection' in knowledge_types:
-                builtin_functions.extend([view_file, view_knowledge_file, display_file])
+                builtin_functions.extend([view_file, display_file])
             if 'note' in knowledge_types:
                 builtin_functions.append(view_note)
         else:
             builtin_functions.extend(
                 [
-                    list_knowledge_bases,
                     search_knowledge_bases,
                     query_knowledge_bases,
                     grep_knowledge_files,
                     search_knowledge_files,
                     query_knowledge_files,
-                    view_knowledge_file,
+                    view_file,
                     display_file,
                 ]
             )
@@ -918,21 +972,27 @@ async def get_builtin_tools(
         ):
             if function not in builtin_functions:
                 builtin_functions.append(function)
-        if metadata.get('terminal_id') and write_context['terminal_enabled']:
+        if machine_id_of(metadata) and write_context['terminal_enabled']:
             builtin_functions.append(import_knowledge_terminal_file)
 
     # Chats tools - search and fetch user's chat history
     if is_builtin_tool_enabled('chats'):
-        builtin_functions.extend([search_chats, view_chat, search_users])
+        builtin_functions.extend([search_chats, view_chat])
+
+    # Users tools - search the user directory (e.g. to resolve @mentions)
+    if is_builtin_tool_enabled('users'):
+        builtin_functions.append(search_users)
 
     if (
         is_builtin_tool_enabled('subagents')
         and config.get('subagents.enable')
-        and getattr(request.state, 'internal', False) is not True
         and not is_temporary_chat_id(metadata.get('chat_id'))
         and await has_user_permission('subagents')
     ):
-        builtin_functions.extend([delegate_task, timer])
+        if is_saved_chat_id(metadata.get('chat_id')):
+            builtin_functions.append(send_message)
+        if not getattr(request.state, 'subagent', False):
+            builtin_functions.extend([delegate_task, timer])
 
     # Add memory tools when memory is enabled and the model allows this builtin category.
     if await memory_enabled(features, model, user):
@@ -943,9 +1003,6 @@ async def get_builtin_tools(
                 read_memory_path,
                 list_memories,
                 update_memory,
-                add_memory,
-                replace_memory_content,
-                delete_memory,
             ]
         )
 
@@ -959,33 +1016,35 @@ async def get_builtin_tools(
     ):
         builtin_functions.extend([search_web, fetch_url])
 
-    # Add image generation/edit tools if builtin category enabled,
+    # Add the image tool if builtin category enabled, generation or editing
     # globally enabled, and allowed by model capability.
     if (
         is_builtin_tool_enabled('image_generation')
-        and config.get('image_generation.enable')
+        and (config.get('image_generation.enable') or config.get('images.edit.enable'))
         and get_model_capability('image_generation')
         and features.get('image_generation')
         and await has_user_permission('image_generation')
     ):
         builtin_functions.append(generate_image)
-    if (
-        is_builtin_tool_enabled('image_generation')
-        and config.get('images.edit.enable')
-        and get_model_capability('image_generation')
-        and features.get('image_generation')
-        and await has_user_permission('image_generation')
-    ):
-        builtin_functions.append(edit_image)
 
     image_tool_suffixes = {}
-    if generate_image in builtin_functions or edit_image in builtin_functions:
+    if generate_image in builtin_functions:
         generation_suffix, edit_suffix, edit_enabled = await get_image_tool_settings(
             request, user, metadata.get('image_generation_engine_id')
         )
-        if not edit_enabled and edit_image in builtin_functions:
-            builtin_functions.remove(edit_image)
-        image_tool_suffixes = {'generate_image': generation_suffix, 'edit_image': edit_suffix}
+        edit_enabled = bool(edit_enabled and config.get('images.edit.enable'))
+        if not edit_enabled and not config.get('image_generation.enable'):
+            builtin_functions.remove(generate_image)
+        image_tool_suffixes = {
+            'generate_image': '\n'.join(
+                part
+                for part in (
+                    generation_suffix if config.get('image_generation.enable') else '',
+                    f'When editing: {edit_suffix}' if edit_enabled and edit_suffix else '',
+                )
+                if part
+            )
+        }
 
     # Add video generation tool if builtin category enabled,
     # globally enabled, and allowed by model capability.
@@ -1009,6 +1068,10 @@ async def get_builtin_tools(
     ):
         builtin_functions.append(execute_code)
 
+    # Programmatic tool calling - a program calls the other tools; only its output returns
+    if config.get('chat.programmatic_tool_calling.enable'):
+        builtin_functions.append(run_program)
+
     # Notes tools - search, view, create, and update user's notes
     notes_enabled = (is_note_chat and 'notes' not in features) or (
         features.get('notes', True)
@@ -1018,7 +1081,7 @@ async def get_builtin_tools(
         and await has_user_permission('notes')
     )
     if notes_enabled:
-        builtin_functions.extend([search_notes, view_note, write_note, replace_note_content])
+        builtin_functions.extend([search_notes, view_note, manage_note])
     elif metadata.get('note_id'):
         builtin_functions.append(view_note)
 
@@ -1028,34 +1091,34 @@ async def get_builtin_tools(
             [
                 search_channels,
                 search_channel_messages,
-                view_channel_thread,
                 view_channel_message,
             ]
         )
 
     # Skills tools - overview, targeted search, and bounded reads of relevant passages.
     skill_ids = sorted(set(extra_params.get('__skill_ids__') or []))
-    workspace_skill_ids = [skill_id for skill_id in skill_ids if not skill_id.startswith('terminal:')]
+    workspace_skill_ids = [skill_id for skill_id in skill_ids if not is_machine_ref(skill_id)]
     if is_builtin_tool_enabled('skills'):
-        if skill_ids:
+        # Keep the tool list stable across turns when a connected machine adds its first skill.
+        if skill_ids or machine_id_of(metadata):
             builtin_functions.extend([view_skill, read_skill_file, grep_skill_files])
         if workspace_skill_ids:
             builtin_functions.append(update_skill_files)
-        if user.get('role') == 'admin' or await has_permission(
-            user.get('id', ''), 'workspace.skills', await Config.get('user.permissions')
-        ):
+        if await has_user_permission('workspace.skills'):
             builtin_functions.append(create_skill)
 
     if ENABLE_TOOLS and is_builtin_tool_enabled('tools'):
-        if user.get('role') == 'admin' or await has_permission(
-            user.get('id', ''), 'workspace.tools', await Config.get('user.permissions')
-        ):
+        if await has_user_permission('workspace.tools'):
             builtin_functions.append(create_tool)
+
+    # Model tool - view, create and update workspace models
+    if is_builtin_tool_enabled('models') and await has_user_permission('workspace.models'):
+        builtin_functions.append(manage_model)
 
     # Task management - break down complex work into trackable steps
     # Task state is stored on the chats row; local/channel IDs do not have one.
-    if is_builtin_tool_enabled('tasks') and is_saved_chat_id(metadata.get('chat_id')):
-        builtin_functions.extend([create_tasks, update_task])
+    if is_builtin_tool_enabled('todos') and is_saved_chat_id(metadata.get('chat_id')):
+        builtin_functions.append(write_todos)
 
     # Automation tools - create and manage scheduled automations from chat
     if (
@@ -1063,14 +1126,25 @@ async def get_builtin_tools(
         and config.get('automations.enable')
         and await has_user_permission('automations')
     ):
-        builtin_functions.extend(
-            [create_automation, update_automation, list_automations, toggle_automation, delete_automation]
-        )
+        builtin_functions.extend([manage_automation, list_automations])
 
-    # Calendar tools - search/create/update/delete events
+    # Task tools - find, read, create and change the tasks in folders
+    if (
+        is_builtin_tool_enabled('tasks')
+        and config.get('tasks.enable')
+        and config.get('folders.enable') is not False
+        and await has_user_permission('folders')
+    ):
+        builtin_functions.extend([search_tasks, manage_task])
+
+    # Calendar tools - list calendars, search/create/update/delete events
     if is_builtin_tool_enabled('calendar') and config.get('calendar.enable') and await has_user_permission('calendar'):
         builtin_functions.extend(
-            [search_calendar_events, create_calendar_event, update_calendar_event, delete_calendar_event]
+            [
+                list_calendars,
+                search_calendar_events,
+                manage_calendar_event,
+            ]
         )
 
     if (
@@ -1080,7 +1154,7 @@ async def get_builtin_tools(
     ):
         builtin_functions.append(notify)
 
-    if getattr(request.state, 'internal', False) is True:
+    if getattr(request.state, 'internal', False) is True or getattr(request.state, 'subagent', False) is True:
         from open_webui.utils.subagents import MUTATING_MEMORY_TOOLS
 
         builtin_functions = [func for func in builtin_functions if func.__name__ not in MUTATING_MEMORY_TOOLS]
@@ -1116,16 +1190,17 @@ async def get_builtin_tools(
         if func.__name__ == 'render_visualization':
             prompt = config.get('chat.visualizations.prompt_template') or ''
             spec['description'] = prompt if prompt.strip() else DEFAULT_VISUALIZATION_PROMPT_TEMPLATE
+        if func.__name__ == 'generate_image':
+            # One tool generates and edits; offer only what is turned on.
+            if not edit_enabled:
+                spec['parameters']['properties'].pop('image_urls', None)
+            elif not config.get('image_generation.enable'):
+                spec['parameters'].setdefault('required', []).append('image_urls')
         if func.__name__ == 'delegate_task':
             from open_webui.utils.subagents import get_subagent_models
 
             parameters = spec.get('parameters', {})
             properties = parameters.get('properties', {})
-            if not config.get('subagents.background_enabled'):
-                properties.pop('background', None)
-                if isinstance(parameters.get('required'), list):
-                    parameters['required'] = [name for name in parameters['required'] if name != 'background']
-
             subagent_models = await get_subagent_models(request, UserModel(**user), model) if user else []
             if subagent_models:
                 properties['model_id']['enum'] = [model['id'] for model in subagent_models]
@@ -1553,6 +1628,8 @@ async def get_tool_servers(request: Request):
                         tool_servers = None
             except Exception as e:
                 log.error(f'Error fetching tool_servers from Redis: {e}')
+        elif request.app.state.TOOL_SERVERS:
+            tool_servers = request.app.state.TOOL_SERVERS
 
         if tool_servers is None:
             tool_servers = await set_tool_servers(request)
@@ -1563,7 +1640,7 @@ async def get_tool_servers(request: Request):
         return getattr(request.app.state, 'TOOL_SERVERS', None) or []
 
 
-async def get_terminal_cwd(
+async def get_machine_cwd(
     base_url: str,
     headers: dict,
     cookies: dict | None = None,
@@ -1572,7 +1649,7 @@ async def get_terminal_cwd(
     """Fetch the current working directory from a terminal server."""
     try:
         cwd_url = f'{base_url.rstrip("/")}/files/cwd'
-        async with get_terminal_client(
+        async with get_machine_client(
             base_url,
             headers.get('X-User-Id'),
             service=service,
@@ -1590,7 +1667,7 @@ async def get_terminal_cwd(
     return None
 
 
-async def get_terminal_system_prompt(
+async def get_machine_system_prompt(
     base_url: str,
     headers: dict,
     cookies: dict | None = None,
@@ -1604,7 +1681,7 @@ async def get_terminal_system_prompt(
     """
     base = base_url.rstrip('/')
     try:
-        async with get_terminal_client(
+        async with get_machine_client(
             base_url,
             headers.get('X-User-Id'),
             service=service,
@@ -1633,15 +1710,15 @@ async def get_terminal_system_prompt(
     return None
 
 
-async def set_terminal_servers(request: Request):
-    """Load and cache OpenAPI specs from all TERMINAL_SERVER_CONNECTIONS."""
+async def set_machines(request: Request):
+    """Load and cache OpenAPI specs from all machine connections."""
     if not ENABLE_TOOL_SERVERS:
         return []
 
-    connections = await Config.get('terminal_server.connections', []) or []
+    connections = await Config.get('machines.connections', []) or []
 
     # Build server configs compatible with get_tool_servers_data
-    # Terminal connections store id/name at top level; translate to info dict
+    # Machine connections store id/name at top level; translate to info dict
     server_configs = []
     for connection in connections:
         if not connection.get('url') or connection.get('server_type') == 'orchestrator':
@@ -1649,7 +1726,7 @@ async def set_terminal_servers(request: Request):
 
         enabled = connection.get('enabled', True)
 
-        base_url = get_terminal_server_url(connection)
+        base_url = get_machine_url(connection)
 
         # Spec discovery has no user, so Session connections use the orchestrator key
         auth_type = connection.get('auth_type', 'bearer')
@@ -1672,7 +1749,7 @@ async def set_terminal_servers(request: Request):
             }
         )
 
-    request.app.state.TERMINAL_SERVERS = await get_tool_servers_data(server_configs)
+    request.app.state.MACHINES = await get_tool_servers_data(server_configs)
 
     # Fetch system prompts concurrently (runs at cache time, not per-request)
     connections_by_id = {c.get('id'): c for c in connections if c.get('id')}
@@ -1684,48 +1761,48 @@ async def set_terminal_servers(request: Request):
         headers = {}
         if connection.get('auth_type', 'bearer') == 'bearer':
             headers.update(bearer_auth_header(connection.get('key', '')))
-        prompt = await get_terminal_system_prompt(server['url'], headers)
+        prompt = await get_machine_system_prompt(server['url'], headers)
         if prompt:
             server['system_prompt'] = prompt
 
     await asyncio.gather(
-        *[_fetch_system_prompt(s) for s in request.app.state.TERMINAL_SERVERS],
+        *[_fetch_system_prompt(s) for s in request.app.state.MACHINES],
         return_exceptions=True,
     )
 
     if request.app.state.redis is not None:
-        await request.app.state.redis.set(
-            f'{REDIS_KEY_PREFIX}:terminal_servers', JSONCodec.dumps(request.app.state.TERMINAL_SERVERS)
-        )
+        await request.app.state.redis.set(f'{REDIS_KEY_PREFIX}:machines', JSONCodec.dumps(request.app.state.MACHINES))
 
-    return request.app.state.TERMINAL_SERVERS
+    return request.app.state.MACHINES
 
 
-async def get_terminal_servers(request: Request):
+async def get_machines(request: Request):
     """Return cached terminal server specs, loading if needed."""
     if not ENABLE_TOOL_SERVERS:
         return []
 
-    terminal_servers = None
+    machines = None
     if request.app.state.redis is not None:
         try:
-            data = await request.app.state.redis.get(f'{REDIS_KEY_PREFIX}:terminal_servers')
+            data = await request.app.state.redis.get(f'{REDIS_KEY_PREFIX}:machines')
             if data is not None:
-                terminal_servers = JSONCodec.loads(data)
-                connections = await Config.get('terminal_server.connections', []) or []
-                if terminal_servers or not any(
+                machines = JSONCodec.loads(data)
+                connections = await Config.get('machines.connections', []) or []
+                if machines or not any(
                     connection.get('url') and connection.get('enabled', True) for connection in connections
                 ):
-                    request.app.state.TERMINAL_SERVERS = terminal_servers
+                    request.app.state.MACHINES = machines
                 else:
-                    terminal_servers = None
+                    machines = None
         except Exception as e:
-            log.error(f'Error fetching terminal_servers from Redis: {e}')
+            log.error(f'Error fetching machines from Redis: {e}')
+    elif request.app.state.MACHINES:
+        machines = request.app.state.MACHINES
 
-    if terminal_servers is None:
-        terminal_servers = await set_terminal_servers(request)
+    if machines is None:
+        machines = await set_machines(request)
 
-    return terminal_servers
+    return machines
 
 
 async def build_terminal_request_context(
@@ -1739,9 +1816,9 @@ async def build_terminal_request_context(
 ) -> tuple[dict, dict, dict]:
     """Resolve (server_data, headers, cookies) for a terminal connection.
 
-    Shared by get_terminal_tools and out-of-band terminal callers (e.g. skill
+    Shared by get_machine_tools and out-of-band terminal callers (e.g. skill
     file sync). Raises RuntimeError for disabled/inaccessible/unavailable
-    terminals, matching get_terminal_tools behavior.
+    terminals, matching get_machine_tools behavior.
     """
     if not ENABLE_TOOL_SERVERS:
         raise RuntimeError('Terminal servers are disabled')
@@ -1781,7 +1858,7 @@ async def build_terminal_request_context(
             'service': service,
         }
     else:
-        terminal_servers = await get_terminal_servers(request)
+        terminal_servers = await get_machines(request)
         server_data = next((server for server in terminal_servers if server.get('id') == terminal_id), None)
     if server_data is None:
         raise RuntimeError(f"Terminal server '{terminal_id}' is unavailable")
@@ -1826,15 +1903,15 @@ async def build_terminal_request_context(
     return server_data, headers, cookies
 
 
-async def get_terminal_tools(
+async def get_machine_tools(
     request: Request,
-    terminal_id: str,
+    machine_id: str,
     user: UserModel,
     extra_params: dict,
 ) -> dict[str, dict] | tuple[dict[str, dict], str | None]:
-    """Resolve tools for a terminal server identified by terminal_id.
+    """Resolve tools for a terminal server identified by machine_id.
 
-    - Finds the connection in TERMINAL_SERVER_CONNECTIONS
+    - Finds the connection in machines.connections
     - Checks access_grants
     - Loads specs from cache
     - Builds callables that route through the terminal proxy
@@ -1853,6 +1930,9 @@ async def get_terminal_tools(
             resolved.get('owner_id'),
             resolved.get('template_id'),
             resolved.get('scope'),
+            resolved.get('instance_id'),
+            (resolved.get('workspace') or {}).get('id'),
+            (resolved.get('workspace') or {}).get('directory'),
             resolved.get('context_id'),
             resolved.get('instance_user_id') or user.id,
             context.get('user_id'),
@@ -1860,9 +1940,9 @@ async def get_terminal_tools(
             context.get('model_id'),
         )
 
-    connection = await find_terminal_connection(user, terminal_id, metadata, request=request)
+    connection = await find_terminal_connection(user, machine_id, metadata, request=request)
     if connection is None:
-        raise RuntimeError(f"Terminal server '{terminal_id}' not found")
+        raise RuntimeError(f"Terminal server '{machine_id}' not found")
 
     binding = instance_binding(connection)
     server_data, headers, cookies = await build_terminal_request_context(
@@ -1870,17 +1950,25 @@ async def get_terminal_tools(
     )
     specs = server_data.get('specs', [])
 
+    background = (
+        is_saved_chat_id(metadata.get('chat_id')) and not metadata.get('automation_id') and not metadata.get('internal')
+    )
+    if any(spec['name'] == 'run_command' for spec in specs):
+        from open_webui.utils.machines.tunnel import get_tunnel
+
+        await get_tunnel(request, user, {**metadata, 'machine_id': machine_id})
+
     # Fetch live with the user's credentials so prompt changes apply without a restart
     connection_config = connection.get('config') or {}
     terminal_cwd = None
     if connection_config.get('working_directory_context', True):
         service = server_data.get('service', 'open_terminal')
         terminal_cwd, system_prompt = await asyncio.gather(
-            get_terminal_cwd(server_data['url'], headers, cookies, service),
-            get_terminal_system_prompt(server_data['url'], headers, cookies, service),
+            get_machine_cwd(server_data['url'], headers, cookies, service),
+            get_machine_system_prompt(server_data['url'], headers, cookies, service),
         )
     else:
-        system_prompt = await get_terminal_system_prompt(
+        system_prompt = await get_machine_system_prompt(
             server_data['url'], headers, cookies, server_data.get('service', 'open_terminal')
         )
     if not system_prompt:
@@ -1897,9 +1985,16 @@ async def get_terminal_tools(
                 tool_spec.get('description', '') + f'\n\nThe current working directory is: {terminal_cwd}'
             )
 
+        if function_name == 'run_command' and background:
+            tool_spec['description'] = (
+                tool_spec.get('description', '')
+                + '\n\nA command still running when the call returns keeps running, and its result starts your '
+                'next reply when it exits.'
+            )
+
         async def make_tool_function(fn_name, srv_data):
             async def tool_function(**kwargs):
-                current = await find_terminal_connection(user, terminal_id, metadata, request=request)
+                current = await find_terminal_connection(user, machine_id, metadata, request=request)
                 if current is None:
                     raise HTTPException(403, 'Terminal access revoked')
                 if instance_binding(current) != binding:
@@ -1922,7 +2017,7 @@ async def get_terminal_tools(
                     data = result[0] if isinstance(result, tuple) else result
                     data = add_file_delivery_links(
                         data,
-                        server_id=terminal_id,
+                        server_id=machine_id,
                         owner_id=user.id,
                         metadata=metadata,
                         secret=WEBUI_SECRET_KEY,
@@ -1930,6 +2025,21 @@ async def get_terminal_tools(
                         context_id=resolved_terminal_context(current, call_headers),
                     )
                     return (data, *result[1:]) if isinstance(result, tuple) else data
+                process = result[0] if isinstance(result, tuple) else result
+                if (
+                    fn_name == 'run_command'
+                    and background
+                    and isinstance(process, dict)
+                    and process.get('status') == 'running'
+                ):
+                    from open_webui.utils.subagents import insert_process_message
+
+                    asyncio.create_task(insert_process_message(request, user, metadata, current, process))
+                    process['note'] = (
+                        'Still running. Its result starts your next reply when it exits. Do only other work, then '
+                        'end this reply with one line on what is running. Do not poll it with get_process_status '
+                        'or set a timer for it.'
+                    )
                 return result
 
             return tool_function
@@ -1938,7 +2048,7 @@ async def get_terminal_tools(
         callable = await get_async_tool_function_and_apply_extra_params(tool_function, {})
 
         tools_dict[function_name] = {
-            'tool_id': f'terminal:{terminal_id}',
+            'tool_id': f'machine:{machine_id}',
             'callable': callable,
             'spec': tool_spec,
             'type': 'terminal',
@@ -1965,7 +2075,7 @@ async def get_tool_server_data(
     error = None
     try:
         timeout = aiohttp.ClientTimeout(total=AIOHTTP_CLIENT_TIMEOUT_TOOL_SERVER_DATA)
-        async with get_terminal_client(
+        async with get_machine_client(
             url, user_id or _headers.get('X-User-Id'), service=service, timeout=timeout, trust_env=True
         ) as session:
             async with session.get(url, headers=_headers, ssl=AIOHTTP_CLIENT_SESSION_TOOL_SERVER_SSL) as response:
@@ -2121,8 +2231,8 @@ async def get_tool_servers_data(servers: list[dict[str, Any]]) -> list[dict[str,
         if info and isinstance(openapi_data, dict):
             openapi_data['info'] = openapi_data.get('info', {})
 
-            if 'name' in info:
-                openapi_data['info']['title'] = info.get('name', 'Tool Server')
+            if info.get('name'):
+                openapi_data['info']['title'] = info['name']
 
             if 'description' in info:
                 openapi_data['info']['description'] = info.get('description', '')
@@ -2248,7 +2358,7 @@ async def execute_tool_server(
             else:
                 body_params = params
 
-        async with get_terminal_client(
+        async with get_machine_client(
             url,
             server_data.get('user_id') or (headers or {}).get('X-User-Id'),
             service=server_data.get('service', 'open_terminal'),
@@ -2256,7 +2366,7 @@ async def execute_tool_server(
             timeout=aiohttp.ClientTimeout(total=AIOHTTP_CLIENT_TIMEOUT_TOOL_SERVER),
         ) as session:
             request_method = getattr(session, http_method.lower())
-            if url.startswith('tether://'):
+            if url.startswith(('tether://', 'ssh://', 'local://')):
                 # A registered tool can have effects even when its OpenAPI operation uses GET.
                 request_method = partial(request_method, idempotent=False)
 

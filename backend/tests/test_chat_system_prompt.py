@@ -17,6 +17,8 @@ from test_web_tool_citations import BACKEND, load_functions
 @pytest.fixture
 def runtime(monkeypatch):
     ns = {
+        'is_new_chat': False,
+        'set_audit_model': lambda model_id: None,
         'deepcopy': copy.deepcopy,
         'Callable': Callable,
         'log': logging.getLogger(__name__),

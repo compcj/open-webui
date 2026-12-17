@@ -215,7 +215,7 @@ async def import_scenario(ns, request, owner, base, data, vectors):
     grant = {'principal_type': 'user', 'principal_id': owner.id, 'permission': 'read'}
 
     async def set_terminal_grant(permitted):
-        await AccessGrants.set_access_grants('terminal', terminal_id, [grant] if permitted else [])
+        await AccessGrants.set_access_grants('machine', terminal_id, [grant] if permitted else [])
 
     await set_terminal_grant(True)
     terminal_key = 'synthetic-terminal-key'
@@ -269,14 +269,19 @@ async def import_scenario(ns, request, owner, base, data, vectors):
     await site.start()
     origin = f'http://127.0.0.1:{site._server.sockets[0].getsockname()[1]}'
     connection['url'] = origin
-    await Config.upsert({'terminal_server.connections': [connection]})
+    await Config.upsert({'machines.connections': [connection]})
 
     # The live resolver uses real connection and per-template grants. Only the
     # unselected Tether transport is stubbed in this isolated subprocess.
     tether = ModuleType('open_webui.utils.tether')
-    tether.get_terminal_connections = AsyncMock(side_effect=AssertionError('Unexpected personal terminal'))
+    tether.get_machine_connections = AsyncMock(side_effect=AssertionError('Unexpected personal terminal'))
     sys.modules[tether.__name__] = tether
+    sys.modules['open_webui.config'].BYPASS_ADMIN_ACCESS_CONTROL = False
+    automation = ModuleType('open_webui.models.automations')
+    automation.Automations = SimpleNamespace(get_by_id=AsyncMock(return_value=SimpleNamespace(user_id=owner.id)))
+    sys.modules[automation.__name__] = automation
     terminal_ns = {
+        'FOLDER_SESSION_ID_PREFIX': 'folder:',
         'Config': Config,
         'ENABLE_TOOL_SERVERS': True,
         'HTTPException': HTTPException,
@@ -295,30 +300,35 @@ async def import_scenario(ns, request, owner, base, data, vectors):
     }
     load_source(
         terminal_ns,
-        'utils/terminals.py',
+        'utils/machines/__init__.py',
         {
             'is_terminal_orchestrator',
-            'get_terminal_server_url',
+            'get_machine_url',
             'terminal_context_config',
             'terminal_context_available',
             'terminal_context_id',
             'get_connection',
             'has_connection_write_access',
-            'require_terminal_access',
-            'template_terminal_id',
+            'require_machine_access',
+            'template_machine_id',
             'split_template_id',
             'server_request',
-            'find_terminal_connection',
-            'terminal_headers',
-            'get_terminal_context',
-            'MissingTerminalContext',
+            'find_machine_connection',
+            'machine_headers',
+            'get_machine_context',
+            'MissingMachineContext',
         },
     )
-    terminal_utils = ModuleType('open_webui.utils.terminals')
+    terminal_ns.update(
+        find_terminal_connection=terminal_ns['find_machine_connection'],
+        get_terminal_server_url=terminal_ns['get_machine_url'],
+        terminal_headers=terminal_ns['machine_headers'],
+    )
+    terminal_utils = ModuleType('open_webui.utils.machines')
     terminal_utils.__dict__.update(terminal_ns)
     sys.modules[terminal_utils.__name__] = terminal_utils
-    load_source(terminal_ns, 'routers/terminals.py', {'_http_terminal_context', '_temporary_terminal_scope'})
-    terminal_router = ModuleType('open_webui.routers.terminals')
+    load_source(terminal_ns, 'routers/machines.py', {'_http_terminal_context', '_temporary_terminal_scope'})
+    terminal_router = ModuleType('open_webui.routers.machines')
     terminal_router.__dict__.update(terminal_ns)
     sys.modules[terminal_router.__name__] = terminal_router
     context = {
@@ -364,7 +374,7 @@ async def import_scenario(ns, request, owner, base, data, vectors):
             await import_knowledge_terminal_file(
                 base.id,
                 '/workspace/word document.docx',
-                __metadata__={'terminal_id': terminal_id, 'automation_id': 'synthetic-automation'},
+                __metadata__={'machine_id': terminal_id, 'automation_id': 'synthetic-automation'},
                 **context,
             )
         )

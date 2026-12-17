@@ -1,5 +1,9 @@
 # 知识库写入工具 / Knowledge write tools
 
+## 0.14 upgrade
+
+The Machines rename preserves the explicit knowledge write switch, attached collection scope and live file permissions. A personal or Tether machine cannot authorize a server-side knowledge import. Select an authorized administrator-managed connection. See [the integration decisions](upstream/v0.14.0-decisions.md).
+
 聊天可将内容保存为已有知识库中的文本文件、直接导入网页或终端文件，也可修改已有文件的检索文本。
 写入是独立授权，默认关闭。工具不会新建知识库、删除文档、管理目录或修改 PDF、Word 等原始上传文件。
 

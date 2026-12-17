@@ -562,7 +562,7 @@ async def test_nonnative_execution_persistence_injection_and_replay_share_exact_
     ns.update(
         uuid4=uuid4,
         is_saved_chat_id=is_saved_chat_id,
-        get_task_model_id=lambda *args: 'task-model',
+        get_system_model_id=lambda *args: 'task-model',
         TASKS=SimpleNamespace(FUNCTION_CALLING='function_calling'),
         escape=escape,
         re=re,
@@ -617,13 +617,13 @@ async def test_nonnative_execution_persistence_injection_and_replay_share_exact_
     sources = flags['sources']
     assert len(sources) == len(executions) == 2
     await ns['persist_injected_tool_results'](request, metadata, sources)
-    first = await ns['apply_source_context_to_messages'](request, body['messages'], sources, 'question')
+    first = await ns['apply_source_context_to_messages'](request, body['messages'], sources, {}, 'question')
     refs = [ref for message in first for ref in message.get('_tool_result_refs', [])]
     assert len(refs) == 2 and refs[0]['batch_id'] == refs[1]['batch_id']
     assert refs[0]['output_id'] != refs[1]['output_id']
     assert all(ref['text'] == raw for ref in refs)
     assert sum(message['content'].count(raw) for message in first) == 2
-    second = await ns['apply_source_context_to_messages'](request, first, sources, 'question')
+    second = await ns['apply_source_context_to_messages'](request, first, sources, {}, 'question')
     assert sum(message['content'].count(raw) for message in second) == 2, 'citation refresh must not add raw copies'
     replay = ns['process_messages_with_output']([persisted], preserve_compaction_ids=True)
     assert [ref for message in replay for ref in message.get('_tool_result_refs', [])] == refs

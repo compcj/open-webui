@@ -111,6 +111,7 @@ async def runtime(tmp_path, monkeypatch):
                 'type_coerce',
                 'update',
                 'text',
+                'or_',
             )
         },
         'Base': base,
@@ -164,6 +165,12 @@ async def runtime(tmp_path, monkeypatch):
             'get_messages_map_by_chat_id',
             '_select_public_message_rows',
             '_public_meta',
+            '_message_to_dict',
+            'get_messages_maps_by_chat_ids',
+            'get_messages_map_by_message_ids',
+            '_messages_map',
+            '_child_ids',
+            'to_message',
         },
     )
     namespace['ChatMessageModel'] = SimpleNamespace(model_validate=lambda row: row)
@@ -174,6 +181,8 @@ async def runtime(tmp_path, monkeypatch):
         classes={'ChatTable'},
         methods={
             '_chat_transaction',
+            '_with_history',
+            '_with_histories',
             '_clean_null_bytes',
             '_add_child_id_to_parent',
             'upsert_message_to_history',
@@ -192,7 +201,7 @@ async def runtime(tmp_path, monkeypatch):
     async def get_chat(chat_id, db=None):
         async with context(db) as session:
             row = await session.get(namespace['Chat'], chat_id)
-            return namespace['ChatModel'].model_validate(row) if row else None
+            return await table._with_history(row, session) if row else None
 
     async def get_message(chat_id, message_id):
         chat = await get_chat(chat_id)
@@ -202,6 +211,8 @@ async def runtime(tmp_path, monkeypatch):
     table.get_message_by_id_and_message_id = get_message
     namespace.update(
         router=APIRouter(),
+        Tags=SimpleNamespace(get_tags_by_resources=AsyncMock(return_value={})),
+        normalize_machine_id=lambda chat: chat,
         Depends=Depends,
         Request=Request,
         HTTPException=HTTPException,
@@ -223,6 +234,8 @@ async def runtime(tmp_path, monkeypatch):
         classes={'MessageForm', 'VoiceMessageForm', 'VoiceMetadataForm'},
         functions={
             'chat_response_for_user',
+            'chat_response',
+            'chat_responses',
             'shared_chat_response',
             'voice_message_response_for_user',
             'insert_chat_voice_message',
@@ -279,8 +292,8 @@ async def runtime(tmp_path, monkeypatch):
                 chat={
                     'title': 'Existing title',
                     'params': {'system': 'owner private'},
-                    'history': {'messages': raw, 'currentId': 'writer-a'},
                 },
+                current_message_id='writer-a',
             )
         )
         await session.flush()
@@ -672,7 +685,6 @@ async def test_missing_voice_metadata_target_does_not_create_message(runtime):
 async def test_delayed_reply_reparents_only_the_same_actors_next_turn(runtime, owner_chat, next_author):
     async with runtime.sessions() as session:
         row = await session.get(runtime.namespace['Chat'], 'chat')
-        history = copy.deepcopy(row.chat['history'])
         next_message = {
             'id': 'next',
             'role': 'user',
@@ -682,10 +694,7 @@ async def test_delayed_reply_reparents_only_the_same_actors_next_turn(runtime, o
             'user_id': next_author,
             'meta': {'private': next_author},
         }
-        history['messages']['next'] = next_message
-        history['messages']['writer-a']['childrenIds'] = ['next']
-        history['currentId'] = 'next'
-        row.chat = {**row.chat, 'history': history}
+        row.current_message_id = 'next'
         await runtime.namespace['ChatMessages'].upsert_message('next', 'chat', next_author, next_message, db=session)
         await session.commit()
     response = await runtime.client.post(
@@ -700,7 +709,7 @@ async def test_delayed_reply_reparents_only_the_same_actors_next_turn(runtime, o
         assert history['messages']['writer-a']['childrenIds'] == ['voice-a']
         assert history['messages']['voice-a']['childrenIds'] == ['next']
     else:
-        assert history['messages']['next'] == next_message
+        assert {k: history['messages']['next'].get(k) for k in next_message} == next_message
         assert history['messages']['writer-a']['childrenIds'] == ['next', 'voice-a']
     async with runtime.sessions() as session:
         row = await session.get(runtime.namespace['ChatMessage'], 'chat-next')
@@ -786,12 +795,11 @@ async def test_cross_chat_parent_is_denied_even_if_the_foreign_message_exists(ru
 
 
 @pytest.mark.asyncio
-async def test_metadata_backfill_preserves_legacy_tool_output_and_citations(runtime):
+async def test_metadata_update_preserves_migrated_tool_output_and_citations(runtime):
     before = (await runtime.chat()).chat['history']['messages']['writer-a']
     async with runtime.sessions() as session:
         row = await session.get(runtime.namespace['ChatMessage'], 'chat-writer-a')
-        await session.delete(row)
-        await session.commit()
+        assert 'history' not in (await session.get(runtime.namespace['Chat'], 'chat')).chat
     response = await runtime.client.post('/chat/messages/writer-a/voice', json={'voice': {'speech': []}})
     assert response.status_code == 200, response.text
     async with runtime.sessions() as session:
@@ -816,11 +824,10 @@ async def test_delayed_voice_reparent_preserves_legacy_next_turn(runtime, owner_
     }
     async with runtime.sessions() as session:
         row = await session.get(runtime.namespace['Chat'], 'chat')
-        history = copy.deepcopy(row.chat['history'])
-        history['messages'][next_message['id']] = next_message
-        history['messages']['writer-a']['childrenIds'] = [next_message['id']]
-        history['currentId'] = next_message['id']
-        row.chat = {**row.chat, 'history': history}
+        row.current_message_id = next_message['id']
+        await runtime.namespace['ChatMessages'].upsert_message(
+            next_message['id'], 'chat', 'writer', next_message, db=session
+        )
         await session.commit()
     response = await runtime.client.post(
         '/chat/voice/messages',
@@ -839,10 +846,6 @@ async def test_delayed_voice_reparent_preserves_legacy_next_turn(runtime, owner_
 @pytest.mark.parametrize('legacy_voice', ['legacy scalar', {'speech': None}, {'speech': {'legacy': True}}])
 async def test_voice_metadata_update_tolerates_malformed_historical_fields(runtime, legacy_voice):
     async with runtime.sessions() as session:
-        chat = await session.get(runtime.namespace['Chat'], 'chat')
-        history = copy.deepcopy(chat.chat['history'])
-        history['messages']['writer-a']['meta']['voice'] = legacy_voice
-        chat.chat = {**chat.chat, 'history': history}
         row = await session.get(runtime.namespace['ChatMessage'], 'chat-writer-a')
         row.meta = {**row.meta, 'voice': legacy_voice}
         await session.commit()

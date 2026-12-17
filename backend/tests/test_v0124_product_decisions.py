@@ -95,7 +95,7 @@ async def test_selected_and_preset_skills_eager_by_default_mentions_stay_eager(l
     start = next(
         i
         for i, node in enumerate(process.body)
-        if isinstance(node, ast.Assign) and ast.unparse(node.targets[0]) == 'activated_skill_ids'
+        if isinstance(node, ast.Assign) and ast.unparse(node.targets[0]) == 'mentioned_skill_ids'
     )
     finish = next(
         i
@@ -108,16 +108,17 @@ async def test_selected_and_preset_skills_eager_by_default_mentions_stay_eager(l
         ast.parse('return activated_skill_ids, skill_ids').body[0],
     ]
     scope = {
-        'form_data': {'skill_ids': ['selected']},
-        'mentioned_skill_ids': {'mentioned'},
+        'form_data': {'skill_ids': ['selected', 'terminal:one']},
+        'chat_context': {'mentioned_skill_ids': ['mentioned']},
+        'extract_skill_ids_from_messages': lambda messages: set(),
         'model': {'info': {'meta': {'skillIds': ['preset']}}},
         'payload_tools': None,
         'Config': SimpleNamespace(get=AsyncMock(return_value=lazy)),
     }
     exec(compile(ast.fix_missing_locations(wrapper), '<skill-selection>', 'exec'), scope)
     activated, available = await scope['run']()
-    assert activated == expected
-    assert set(available) == {'selected', 'mentioned', 'preset'}
+    assert activated == (expected if lazy else expected | {'machine:one'})
+    assert set(available) == {'selected', 'mentioned', 'preset', 'machine:one'}
 
 
 @pytest.mark.asyncio
@@ -143,6 +144,7 @@ def sharing():
         'HTTPException': HTTPException,
         'PRINCIPAL_TYPE_USER': 'user',
         'PRINCIPAL_TYPE_GROUP': 'group',
+        'PRINCIPAL_TYPE_TEAM': 'team',
         'PRINCIPAL_TYPE_ANYONE': 'anyone',
         'WILDCARD_PRINCIPAL_ID': '*',
     }
@@ -170,6 +172,15 @@ def sharing():
 async def test_creation_filters_forbidden_grants_but_access_save_fails_without_mutation(sharing):
     grant = {'principal_type': 'user', 'principal_id': '*', 'permission': 'read'}
     assert await sharing['filter_allowed_access_grants']({}, 'owner', 'user', [grant], 'skill') == []
+    team = {'principal_type': 'team', 'principal_id': 'one', 'permission': 'read'}
+    assert await sharing['filter_allowed_access_grants']({}, 'owner', 'user', [team], 'skill') == []
+    with pytest.raises(HTTPException) as forbidden:
+        await sharing['validate_access_grants']({}, 'owner', 'user', [team], 'skill')
+    assert forbidden.value.status_code == 403
+    sharing['get_permissions'].return_value['access_grants']['allow_teams'] = True
+    assert (await sharing['validate_access_grants']({}, 'owner', 'user', [team], 'skill'))[0][
+        'principal_type'
+    ] == 'team'
     skill = SimpleNamespace(id='skill', user_id='owner', name='Skill')
     writes = AsyncMock()
     sharing.update(

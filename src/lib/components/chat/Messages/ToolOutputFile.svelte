@@ -1,5 +1,5 @@
 <script lang="ts">
-	import { resolveTerminalTarget } from '$lib/apis/terminal';
+	import { resolveMachineTarget } from '$lib/apis/machines';
 	// Keep keys in nested template expressions visible to i18next-parser.
 	// $i18n.t("Terminal unavailable");
 	// $i18n.t("No preview available");
@@ -11,10 +11,10 @@
 	import {
 		settings,
 		config,
-		selectedTerminalId,
+		selectedMachineId,
 		showTabs,
 		showFileNavPath,
-		terminalServers,
+		machines,
 		user
 	} from '$lib/stores';
 	import {
@@ -24,7 +24,7 @@
 		getFileDelivery,
 		readFile,
 		validateDeliveryUrl
-	} from '$lib/apis/terminal';
+	} from '$lib/apis/machines';
 	import { getFileContentById } from '$lib/apis/files';
 	import FilePreview from '$lib/components/chat/FileNav/FilePreview.svelte';
 	import Icon from '$lib/components/chat/FileNav/Icon.svelte';
@@ -46,7 +46,7 @@
 	let error = '';
 	let showRaw = false;
 	let objectUrls: string[] = [];
-	let terminal: ReturnType<typeof resolveTerminalTarget> = null;
+	let terminal: ReturnType<typeof resolveMachineTarget> = null;
 
 	let fileImageUrl: string | null = null;
 	let fileVideoUrl: string | null = null;
@@ -75,14 +75,14 @@
 	$: path = String(fileId ? item.name : item?.full_path || item?.path || '');
 	$: name = String(item?.name || path.split('/').filter(Boolean).at(-1) || 'file');
 	$: targetPage = normalizeDocumentTargetPage(item?.page);
-	$: selector = item?.terminal_selector;
+	$: selector = item?.machine_selector ?? item?.terminal_selector;
 	$: signedDelivery = typeof item?.download_url === 'string';
 	$: deliveryOwner = typeof item?.owner_id === 'string' && item.owner_id === $user?.id;
 	$: {
 		(selector,
 			signedDelivery,
-			$terminalServers,
-			$selectedTerminalId,
+			$machines,
+			$selectedMachineId,
 			$settings,
 			$config,
 			$user,
@@ -125,10 +125,10 @@
 	const t = (key: string, vars?: Record<string, unknown>) => $i18n?.t?.(key, vars) ?? key;
 
 	function resolveTerminal() {
-		if (!selector || (!signedDelivery && selector !== $selectedTerminalId)) return null;
-		return resolveTerminalTarget(
+		if (!selector || (!signedDelivery && selector !== $selectedMachineId)) return null;
+		return resolveMachineTarget(
 			selector,
-			$terminalServers ?? [],
+			$machines ?? [],
 			temporaryContext?.terminalCredential(localStorage.token, chatId) ?? localStorage.token,
 			{ chatId: item?.session_id || chatId, modelId },
 			$settings?.terminalServers ?? []
@@ -193,7 +193,7 @@
 					if (!previewIsCurrent(key)) return;
 					fileContent = await current(result.blob.text());
 				} else {
-					const isSystem = ($terminalServers ?? []).some((server) => server.id === selector);
+					const isSystem = ($machines ?? []).some((server) => server.id === selector);
 					const [content, delivery] = await Promise.all([
 						readFile(activeTerminal, path),
 						isSystem ? getFileDelivery(activeTerminal, path) : Promise.resolve(null)
@@ -325,23 +325,23 @@
 </script>
 
 <div
-	class="my-2 w-full overflow-hidden rounded-xl border border-gray-200 bg-white dark:border-white/8 dark:bg-gray-950/20"
+	class="my-2 w-full overflow-hidden rounded-xl border border-base-200 bg-base-0 dark:border-base-0/8 dark:bg-base-950/20"
 >
 	<div
-		class="flex h-8 items-center {expanded ? 'border-b border-gray-100 dark:border-white/8' : ''}"
+		class="flex h-8 items-center {expanded ? 'border-b border-base-100 dark:border-base-0/8' : ''}"
 	>
 		<button
 			type="button"
-			class="flex h-full min-w-0 flex-1 items-center gap-2 px-2.5 text-left"
+			class="flex h-full min-w-0 flex-1 items-center gap-2 px-2.5 text-start"
 			on:click={() => (expanded = !expanded)}
 			aria-expanded={expanded}
 		>
 			<div
-				class="flex size-5 shrink-0 items-center justify-center text-gray-500 dark:text-gray-400"
+				class="flex size-5 shrink-0 items-center justify-center text-base-500 dark:text-base-400"
 			>
 				<Icon name={fileIconName(name || path || '', 'file')} size={14} />
 			</div>
-			<div class="min-w-0 flex-1 truncate text-xs font-medium text-gray-800 dark:text-gray-100">
+			<div class="min-w-0 flex-1 truncate text-xs font-medium text-base-800 dark:text-base-100">
 				{name}
 			</div>
 		</button>
@@ -359,7 +359,7 @@
 			{/if}
 			<button
 				type="button"
-				class="mr-1 flex size-6 shrink-0 items-center justify-center rounded text-gray-400 transition-colors hover:text-gray-700 disabled:opacity-40 disabled:hover:text-gray-400 dark:text-gray-500 dark:hover:text-gray-200 dark:disabled:hover:text-gray-500"
+				class="me-1 flex size-6 shrink-0 items-center justify-center rounded text-base-400 transition-colors hover:text-base-700 disabled:opacity-40 disabled:hover:text-base-400 dark:text-base-500 dark:hover:text-base-200 dark:disabled:hover:text-base-500"
 				disabled={unavailable}
 				on:click|stopPropagation={downloadFile}
 				aria-label={t('Download')}
@@ -382,14 +382,14 @@
 
 	{#if expanded}
 		{#if unavailable}
-			<div class="px-4 py-3 text-xs text-gray-500 dark:text-gray-400">
-				{t('Terminal unavailable')}
+			<div class="px-4 py-3 text-xs text-base-500 dark:text-base-400">
+				{t('Machine unavailable')}
 			</div>
 		{:else if error}
 			<div class="px-4 py-3 text-xs text-red-500 dark:text-red-400">{error}</div>
 		{:else}
 			<div
-				class="{previewClass} max-h-[75vh] min-h-24 resize-y overflow-hidden bg-gray-50 dark:bg-gray-950"
+				class="{previewClass} max-h-[75vh] min-h-24 resize-y overflow-hidden bg-base-50 dark:bg-base-950"
 			>
 				<FilePreview
 					selectedFile={path}
@@ -414,7 +414,7 @@
 				/>
 				{#if !loading && fileImageUrl === null && fileVideoUrl === null && fileAudioUrl === null && filePdfData === null && fileSqliteData === null && fileModelData === null && fileDocxData === null && fileContent === null && excelWorkbook === null && fileOfficeSlides === null}
 					<div
-						class="flex h-full items-center justify-center px-3 text-xs text-gray-500 dark:text-gray-400"
+						class="flex h-full items-center justify-center px-3 text-xs text-base-500 dark:text-base-400"
 					>
 						{t('No preview available')}
 					</div>

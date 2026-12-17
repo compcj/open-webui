@@ -161,6 +161,7 @@ def test_skill_export_requires_one_selected_skill(count):
         get_async_session=lambda: None,
         HTTPException=HTTPException,
     )
+    scope['asyncio'] = asyncio
     exec(compile(tree, str(path), 'exec'), scope)
     with pytest.raises(HTTPException) as error:
         asyncio.run(scope['export_skills'](None, 'skill', ['demo'] * count, None, SimpleNamespace(role='admin'), None))
@@ -206,6 +207,7 @@ def test_skill_export_uses_requested_historical_snapshot_and_roundtrips_binary()
         get_skill_snapshot=get_snapshot,
         zip_export=sf.zip_export,
     )
+    scope['asyncio'] = asyncio
     exec(compile(tree, str(path), 'exec'), scope)
     response = asyncio.run(
         scope['export_skills'](None, 'skill', ['demo'], 'old-version', SimpleNamespace(role='admin'), None)

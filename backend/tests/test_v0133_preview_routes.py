@@ -132,7 +132,7 @@ def preview_api(api, monkeypatch, preview_database):
         monkeypatch.setattr(env, key, value, raising=False)
     config = sys.modules['open_webui.models.config'].Config
     config.get.side_effect = lambda key, default=None: (
-        [api.connection] if key == 'terminal_server.connections' else settings.get(key, default)
+        [api.connection] if key == 'machines.connections' else settings.get(key, default)
     )
     for method in ('get_preview_port', 'claim_preview_port', 'settle_preview_port'):
         monkeypatch.setattr(config, method, getattr(preview_database, method), raising=False)
@@ -167,7 +167,7 @@ def preview_api(api, monkeypatch, preview_database):
     monkeypatch.setattr(auth, 'decode_token', claims.get, raising=False)
     monkeypatch.setattr(auth, 'get_verified_user', get_verified_user)
     monkeypatch.setattr(auth, 'get_verified_user_by_token', get_verified_user_by_token)
-    monkeypatch.setitem(sys.modules, 'open_webui.routers.terminals', api.router)
+    monkeypatch.setitem(sys.modules, 'open_webui.routers.machines', api.router)
     preview = api.preview
     monkeypatch.setattr(preview, 'decode_token', claims.get)
     monkeypatch.setattr(preview, 'get_verified_user_by_token', get_verified_user_by_token)

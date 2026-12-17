@@ -581,7 +581,7 @@ def test_terminal_sync_cache_isolates_actor_and_effective_terminal_context(monke
         current = headers.get('X-Terminal-Model-Id') or headers.get('X-Terminal-Context-Id')
         return f'/users/{headers["X-User-Id"]}/{current}'
 
-    tools.get_terminal_cwd = AsyncMock(side_effect=cwd)
+    tools.get_machine_cwd = AsyncMock(side_effect=cwd)
     monkeypatch.setitem(sys.modules, tools.__name__, tools)
 
     async def context(request, user, terminal_id, metadata):
@@ -619,6 +619,6 @@ def test_terminal_sync_cache_isolates_actor_and_effective_terminal_context(monke
         other = await sr.sync_skill_files(request, {'id': 'writer'}, 'terminal', alternate, 'demo', files, {})
         assert other.startswith('/users/writer/automation:other/')
         assert tools.execute_tool_server.await_count > calls
-        assert tools.get_terminal_cwd.await_count == 3
+        assert tools.get_machine_cwd.await_count == 3
 
     asyncio.run(exercise())

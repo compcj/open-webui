@@ -4,7 +4,7 @@ import { ScriptTarget, transpileModule } from 'typescript';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { TemporaryContextController } from '$lib/utils/temporary-context';
 import { getChatToolResult } from '$lib/apis/chats';
-import { readFile, resolveTerminalTarget } from '$lib/apis/terminal';
+import { readFile, resolveMachineTarget } from '$lib/apis/machines';
 import { config } from '$lib/stores';
 
 const tab = readFileSync(new URL('./ChatTab.svelte', import.meta.url), 'utf8');
@@ -12,7 +12,7 @@ const source = readFileSync(new URL('../Chat.svelte', import.meta.url), 'utf8');
 const statements: any[] = parse(source).instance!.content.body;
 const credentialDeclaration = statements
 	.flatMap((node) => node.declarations ?? [])
-	.filter((node) => ['temporaryTerminalCredential', 'temporaryContext'].includes(node.id?.name))
+	.filter((node) => ['temporaryMachineCredential', 'temporaryContext'].includes(node.id?.name))
 	.map((node) => `let ${source.slice(node.start, node.end)};`)
 	.join('\n');
 const registration = statements
@@ -79,17 +79,17 @@ const createSideView = () => {
 	const resolveFile = (chatId: string) =>
 		new Function(
 			'temporaryContext',
-			'resolveTerminalTarget',
+			'resolveMachineTarget',
 			'chatId',
 			transpileModule(
-				`const item = {}, modelId = null, selector = 'server', signedDelivery = true, $selectedTerminalId = 'other-terminal';
-				const $terminalServers = [{id:'server',url:'/api/v1/terminals/server'}];
+				`const item = {}, modelId = null, selector = 'server', signedDelivery = true, $selectedMachineId = 'other-terminal';
+				const $machines = [{id:'server',url:'/api/v1/machines/server'}];
 				const $settings = {}, $config = {features:{}};
 				${fileSource.slice(terminalResolver.start, terminalResolver.end)}
 				return resolveTerminal();`,
 				{ compilerOptions: { target: ScriptTarget.ES2022 } }
 			).outputText
-		)(context, resolveTerminalTarget, chatId);
+		)(context, resolveMachineTarget, chatId);
 	return { actor, controller, context, viewer, resolveFile };
 };
 
@@ -125,7 +125,7 @@ describe('side-chat terminal output credentials', () => {
 		expect(view.resolveFile('temporary:side-scope').key).toBe(terminal.key);
 		await expect(readFile(terminal, '/workspace/result.txt')).resolves.toBe('terminal original');
 		expect(vi.mocked(fetch).mock.calls.at(-1)).toEqual([
-			'/api/v1/terminals/server/files/read?path=%2Fworkspace%2Fresult.txt',
+			'/api/v1/machines/server/files/read?path=%2Fworkspace%2Fresult.txt',
 			{
 				headers: {
 					Authorization: 'Bearer actor-token',
@@ -163,7 +163,7 @@ describe('side-chat terminal output credentials', () => {
 			if (change === 'close') await view.controller.close();
 			vi.mocked(fetch).mockClear();
 			await expect(readFile(terminal, '/workspace/result.txt')).rejects.toThrow(
-				'Terminal context changed'
+				'Machine context changed'
 			);
 			expect(fetch).not.toHaveBeenCalled();
 		}

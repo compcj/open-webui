@@ -1,3 +1,4 @@
+import { rubyExtension } from '$lib/utils/marked/ruby-extension';
 import { marked, type MarkedExtension } from 'marked';
 import { replaceOutsideCode, replaceTokens, processResponseContent } from '$lib/utils';
 import markedExtension from '$lib/utils/marked/extension';
@@ -21,7 +22,8 @@ marked.use({
 	extensions: [
 		mentionExtension({ triggerChar: '@' }),
 		mentionExtension({ triggerChar: '#' }),
-		mentionExtension({ triggerChar: '$' })
+		mentionExtension({ triggerChar: '$' }),
+		rubyExtension()
 	]
 });
 
