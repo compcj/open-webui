@@ -376,7 +376,9 @@ class AutomationTable:
         db: Optional[AsyncSession] = None,
         *,
         expected: Optional[AutomationModel] = None,
+        target_chat_id: Optional[str] = None,
     ) -> Optional[AutomationModel]:
+        """Save an edit; `target_chat_id` points prompts at that chat in the same write (see set_target_ref)."""
         async with get_async_db_context(db) as db:
             if expected is not None:
                 # The permissions and preserved fields were checked against this
@@ -399,6 +401,8 @@ class AutomationTable:
                     or row.folder_id != expected.folder_id
                     or row.expires_at != expected.expires_at
                     or row.meta != expected.meta
+                    # A finished or expired run turns it off without counting as an edit.
+                    or row.is_active != expected.is_active
                 )
             ):
                 return None
@@ -413,6 +417,8 @@ class AutomationTable:
             data['action']['target'] = keep_target_refs(
                 data['action'].get('target'), (previous.get('action') or {}).get('target')
             )
+            if target_chat_id:
+                data['action']['target'] = {**(data['action']['target'] or {'type': 'chat'}), 'chat_id': target_chat_id}
             # Old state may not fit new code.
             if data['action'].get('code') != (previous.get('action') or {}).get('code'):
                 row.state = None
@@ -513,10 +519,23 @@ class AutomationTable:
         id: str,
         next_run_at: Optional[int],
         db: Optional[AsyncSession] = None,
+        *,
+        expected: Optional[AutomationModel] = None,
     ) -> Optional[AutomationModel]:
+        """Flip whether it runs; given `expected`, only while it is still that version."""
         async with get_async_db_context(db) as db:
-            row = await db.get(Automation, id)
-            if not row:
+            if expected is not None:
+                # Take the SQLite write lock before comparing, as update_by_id does.
+                claim = await db.execute(
+                    update(Automation)
+                    .where(Automation.id == id, Automation.updated_at == expected.updated_at)
+                    .values(updated_at=Automation.updated_at)
+                    .execution_options(synchronize_session=False)
+                )
+                if not claim.rowcount:
+                    return None
+            row = await db.get(Automation, id, populate_existing=True, with_for_update=expected is not None)
+            if not row or (expected is not None and (row.data != expected.data or row.is_active != expected.is_active)):
                 return None
             row.is_active = not row.is_active
             if row.expires_at and next_run_at and next_run_at > row.expires_at:
@@ -526,10 +545,28 @@ class AutomationTable:
             await db.commit()
             return AutomationModel.model_validate(row)
 
-    async def delete(self, id: str, db: Optional[AsyncSession] = None) -> bool:
+    async def delete(
+        self, id: str, db: Optional[AsyncSession] = None, *, expected: Optional[AutomationModel] = None
+    ) -> bool:
+        """Delete the automation; given `expected`, only while it is still that version and unshared."""
         async with get_async_db_context(db) as db:
-            row = await db.get(Automation, id)
-            if not row:
+            if expected is not None:
+                # Take the SQLite write lock before comparing, as update_by_id does.
+                claim = await db.execute(
+                    update(Automation)
+                    .where(Automation.id == id, Automation.updated_at == expected.updated_at)
+                    .values(updated_at=Automation.updated_at)
+                    .execution_options(synchronize_session=False)
+                )
+                if not claim.rowcount:
+                    return False
+            row = await db.get(Automation, id, populate_existing=True, with_for_update=expected is not None)
+            if not row or (expected is not None and row.data != expected.data):
+                return False
+            # Sharing saves grants without touching the row; it counts as a change too.
+            if expected is not None and await db.scalar(
+                select(AccessGrant.id).filter_by(resource_type='automation', resource_id=id).limit(1)
+            ):
                 return False
             from open_webui.models.notifications import delete_notifications
 

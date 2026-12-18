@@ -4041,7 +4041,7 @@ async def view_skill(
         | set(context.get('loaded_skill_ids') or [])
         | set(context.get('skill_ids') or [])
     )
-    normalized_id = id if isinstance(id, str) and id.startswith('terminal:') else str(id).lower()
+    normalized_id = id if is_machine_ref(id) else str(id).lower()
     if normalized_id not in context_skill_ids:
         return JSONCodec.dumps({'error': 'Skill not available in this chat context'})
 
@@ -4982,7 +4982,8 @@ async def manage_automation(
             name=automation.name if automation.name is not None else saved.name,
             folder_id=folder_id,
             data=AutomationData(triggers=triggers, action=action),
-            is_active=saved.is_active if saved else True,
+            # A pause or resume given with other changes is written with them, in one conditional write.
+            is_active=(saved.is_active if automation.is_active is None else automation.is_active) if saved else True,
             expires_at=expires,
         )
         tz = user.timezone
@@ -4997,9 +4998,17 @@ async def manage_automation(
                 try:
                     preview = await execute_automation_code(__request__, user, created, 'manual')
                 except Exception as e:
-                    await Automations.delete(created.id)
+                    # An edit made during the first run is the owner's; keep it.
+                    if not await Automations.delete(created.id, expected=created):
+                        return JSONCodec.dumps(
+                            {
+                                'error': f'The code failed its first run: {e}. The automation changed meanwhile, so it was kept.'
+                            }
+                        )
                     return JSONCodec.dumps({'error': f'The code failed its first run, so nothing was saved: {e}'})
-                await Automations.update_state_by_id(created.id, preview.state if preview else None)
+                await Automations.update_state_by_id(
+                    created.id, preview.state if preview else None, expected_action=created.data['action']
+                )
 
             return JSONCodec.dumps(
                 {
@@ -5022,25 +5031,28 @@ async def manage_automation(
 
         updated = saved
         if automation.model_fields_set - {'is_active'}:
-            updated = await Automations.update_by_id(id, form, next_run)
-            if chat_id:
-                # A save keeps the chat the runner last used; point it at the one this was asked from.
-                await Automations.set_target_ref(id, 'chat_id', chat_id)
-                updated = await Automations.get_by_id(id)
             if automation.next_run_at:
                 try:
-                    await Automations.update_state_by_id(
-                        id, updated.state, await schedule_next_run_at(automation.next_run_at, user)
-                    )
+                    next_run = await schedule_next_run_at(automation.next_run_at, user)
                 except ValueError as e:
                     return JSONCodec.dumps({'error': f'Invalid next_run_at: {e}'})
-                updated = await Automations.get_by_id(id)
-        if automation.is_active is not None and automation.is_active != updated.is_active:
-            # Pausing keeps the owner's schedule timezone.
-            owner = user if updated.user_id == user_id else await Users.get_user_by_id(updated.user_id)
-            updated = await Automations.toggle(
-                id, await schedule_next_run(updated.data, tz=owner.timezone if owner else None)
+            # One write, only over the version checked above, like the editor's conditional save. A resume
+            # given here takes effect together with the edit, its next run and the chat it was asked from
+            # (a save otherwise keeps the chat the runner last used); a pause clears the next run.
+            updated = await Automations.update_by_id(
+                id, form, next_run if form.is_active else None, expected=saved, target_chat_id=chat_id
             )
+            if updated is None:
+                return JSONCodec.dumps({'error': 'Automation changed meanwhile. Read it again before updating.'})
+        elif automation.is_active is not None and automation.is_active != saved.is_active:
+            # Pausing keeps the owner's schedule timezone.
+            owner = user if saved.user_id == user_id else await Users.get_user_by_id(saved.user_id)
+            # Flipped only while still the version checked above: a finished run may have turned it off.
+            updated = await Automations.toggle(
+                id, await schedule_next_run(saved.data, tz=owner.timezone if owner else None), expected=saved
+            )
+            if updated is None:
+                return JSONCodec.dumps({'error': 'Automation changed meanwhile. Read it again before updating.'})
 
         return JSONCodec.dumps(
             {

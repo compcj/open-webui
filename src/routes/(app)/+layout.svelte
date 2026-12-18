@@ -65,7 +65,6 @@
 	import UserProfileModal from '$lib/components/UserProfileModal.svelte';
 	import AccountPending from '$lib/components/layout/Overlay/AccountPending.svelte';
 	import UpdateInfoToast from '$lib/components/layout/UpdateInfoToast.svelte';
-	import SettingsModal from '$lib/components/chat/SettingsModal.svelte';
 	import Spinner from '$lib/components/common/Spinner.svelte';
 	import { loadKeybindings, matchKeybinding, Shortcut } from '$lib/shortcuts';
 	import { canUseTemporaryChats } from '$lib/utils/settings-access';
@@ -79,9 +78,27 @@
 	});
 
 	let loaded = false;
-	// Settings (including the admin panels) mount on first open, then stay mounted.
-	let settingsRequested = false;
-	$: if ($showSettings) settingsRequested = true;
+	// Settings (including the admin panels) load and mount on first open, then stay mounted.
+	let settingsModule: Promise<
+		typeof import('$lib/components/chat/SettingsModal.svelte') | null
+	> | null = null;
+	// Until the first load finishes, Settings has no history entry (see syncSettingsUrl).
+	let settingsReady = false;
+	$: if ($showSettings && !settingsModule) {
+		settingsModule = import('$lib/components/chat/SettingsModal.svelte').then(
+			(module) => {
+				settingsReady = true;
+				return module;
+			},
+			(error) => {
+				// A failed load closes Settings, so opening it again retries
+				settingsModule = null;
+				showSettings.set(false);
+				toast.error(`${error}`);
+				return null;
+			}
+		);
+	}
 	$: routeHasTabs = [
 		'/(app)',
 		'/(app)/c/[id]',
@@ -289,8 +306,9 @@
 			// Left the settings entry: Back, or the step back taken when settings closed.
 			if (stepBackPending) stepBackPending = false;
 			else if ($showSettings) showSettings.set(false);
-		} else if (!$showSettings) {
-			// Forward (or Back) onto a settings entry reopens it on that tab.
+		} else if (!$showSettings || !settingsReady) {
+			// Forward (or Back) onto a settings entry reopens it on that tab, also in place of a
+			// first open that is still loading.
 			showSettings.set(parseSettingsPath(location.pathname)?.tab ?? 'general');
 		}
 	};
@@ -311,9 +329,17 @@
 		}
 	};
 
+	// Leaving the page while Settings still loads closes it; it would otherwise open over the
+	// next page. Back or Forward between shallow entries (pushState) skips beforeNavigate, so
+	// popstate closes it too. Forward onto a settings entry reopens it (onSettingsEntry).
+	const cancelPendingSettings = () => {
+		if ($showSettings && !settingsEntry && !settingsReady) showSettings.set(false);
+	};
+
 	// Following a link out of settings keeps the settings entry behind it in history.
 	beforeNavigate((navigation) => {
 		if (navigation.type !== 'popstate' && settingsEntry) leavingSettings = true;
+		cancelPendingSettings();
 	});
 	afterNavigate(() => {
 		leavingSettings = false;
@@ -579,8 +605,14 @@
 	};
 </script>
 
-{#if settingsRequested}
-	<SettingsModal bind:show={$showSettings} onTabChange={syncSettingsUrl} />
+<svelte:window on:popstate={cancelPendingSettings} />
+{#if settingsModule}
+	{#await settingsModule then module}
+		{#if module}
+			{@const SettingsModal = module.default}
+			<SettingsModal bind:show={$showSettings} onTabChange={syncSettingsUrl} />
+		{/if}
+	{/await}
 {/if}
 <ChangelogModal bind:show={$showChangelog} />
 <UserProfileModal bind:userId={profileUserId} />

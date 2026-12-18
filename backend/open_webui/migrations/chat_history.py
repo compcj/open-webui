@@ -22,6 +22,22 @@ def _conflict(chat_id, message_id, field):
     raise RuntimeError(f'Chat {chat_id} message {message_id}: conflicting {field} before {REVISION}')
 
 
+def _cycles(parents):
+    """Each parent cycle, as the ids on it."""
+    seen, cycles = set(), []
+    for start in parents:
+        path, position = [], {}
+        node = start
+        while isinstance(node, str) and node in parents and node not in seen:
+            seen.add(node)
+            position[node] = len(path)
+            path.append(node)
+            node = parents[node]
+        if isinstance(node, str) and node in position:
+            cycles.append(path[position[node] :])
+    return cycles
+
+
 def _legacy_messages(revision, chat_id, blob, history, by_id):
     """Map synthetic list positions to durable row IDs before comparing either copy."""
     nested, flat = history.get('messages'), blob.get('messages')
@@ -144,6 +160,17 @@ def _reconcile(conn, revision, chat_id, blob, current, *, apply):
         if blob.get('messages'):
             _restore_branch_outputs(chat_id, blob['messages'], messages, by_id)
 
+    def parents(messages):
+        # The parent each row's column commits, and the one the message reads back with:
+        # a `parentId` that differs from the column is kept in `data`, which wins on read.
+        committed = {mid: revision._message_columns(message)['parent_id'] for mid, message in messages.items()}
+        read = {
+            mid: message['parentId'] if 'parentId' in message else committed[mid] for mid, message in messages.items()
+        }
+        return committed, read
+
+    blob_parents = parents(messages)
+
     # Legacy deletions can leave orphaned analytics rows. Keep any row with
     # execution state, recorded output, unresolved work or a saved V2 reference,
     # together with its ancestry. Retain upstream deletion of unreferenced rows.
@@ -223,6 +250,13 @@ def _reconcile(conn, revision, chat_id, blob, current, *, apply):
         if 'timestamp' in message:
             saved.pop('timestamp', None)
         messages[mid] = {**message, **saved}
+    # A row's parent wins, but a row without one keeps the blob's. Each copy can be
+    # acyclic while their mixture is not: stop instead of guessing the ancestry.
+    sources = (*blob_parents, {mid: row.parent_id for mid, row in by_id.items()})
+    for graph in parents(messages):
+        for cycle in _cycles(graph):
+            if not any(all(source.get(mid) == graph[mid] for mid in cycle) for source in sources):
+                _conflict(chat_id, min(cycle), 'branch ancestry')
     return {**blob, 'history': {**history, 'messages': messages}}, current
 
 

@@ -958,10 +958,27 @@ async def execute_automation_code(
         '__oauth_token__': await get_system_oauth_token(request, user),
     }
 
+    def grants(value: dict) -> dict:
+        # What approved the tools and where they run. Machine validation may normalize the stored model ID in place.
+        return {'machine': automation_machine_of(value), **{key: value.get(key) for key in ('type', 'code', 'tools')}}
+
+    async def check_grants():
+        # Grants are live at each dispatch: once the owner changes the code, its tools or machine, or
+        # automations or code actions are turned off, the running program makes no further calls.
+        current = await Automations.get_by_id(automation.id)
+        if (
+            not current
+            or grants((current.data or {}).get('action') or {}) != grants(action)
+            or not await Config.get('automations.enable')
+            or not await Config.get('automations.code.enable', False)
+        ):
+            raise ValueError('The automation changed or was turned off while running; no further tool calls.')
+
     async def call_tool(path: str, arguments: Optional[dict] = None):
         source = approved.get(path)
         if source is None:
             raise ValueError(f'Tool "{path}" was not approved for this automation.')
+        await check_grants()
         arguments = arguments or {}
         if source['type'] == 'mcp':
             connected = await connect_mcp_server(request, source['server_id'], user, extra_params)
@@ -971,6 +988,8 @@ async def execute_automation_code(
             try:
                 if not _mcp_tool_available(client, specs, source['name']):
                     raise ValueError(f'Tool "{path}" is not available.')
+                # Connecting and listing tools take time; check again right before the call.
+                await check_grants()
                 raw = await client.call_tool_raw(source['name'], arguments)
             finally:
                 await client.disconnect()
@@ -996,6 +1015,7 @@ async def execute_automation_code(
             # automation, wait for the output; a command still running when the run's time is up fails the call.
             if source['type'] == 'machine' and source['name'] == 'run_command':
                 arguments = {'wait': min(timeout, 300), **arguments}
+            await check_grants()
             result = await tools[source['name']]['callable'](**arguments)
             result = result[0] if isinstance(result, tuple) else result
             if source['type'] == 'machine' and source['name'] == 'run_command':

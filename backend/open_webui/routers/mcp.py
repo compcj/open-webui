@@ -271,7 +271,12 @@ async def dispatch(request, user, message, context, turn):
                     ]
                 },
             )
-        from open_webui.utils.middleware import ToolApprovalRequired, execute_tool_call, process_tool_result
+        from open_webui.utils.middleware import (
+            ToolApprovalRequired,
+            _is_tool_result_error,
+            execute_tool_call,
+            process_tool_result,
+        )
 
         name = params.get('name') or ''
         if name not in tools:
@@ -315,11 +320,14 @@ async def dispatch(request, user, message, context, turn):
             except ToolApprovalRequired:
                 return error(message, -32001, 'Tool changed during approval')
         result, _, _ = await process_tool_result(request, name, result, tool_type, direct, metadata, user)
+        # The executor reports a failure as its result rather than in the call's status. Classify
+        # the processed content, as a chat does, so wrapped (result, headers) failures count too.
+        failed = tool_call.get('status') == 'failed' or _is_tool_result_error(result)
         return reply(
             message,
             {
                 'content': [{'type': 'text', 'text': result if isinstance(result, str) else json.dumps(result)}],
-                'isError': tool_call.get('status') == 'failed',
+                'isError': failed,
             },
         )
     finally:

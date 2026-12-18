@@ -4,7 +4,12 @@
 	import type { ImageGenerationEngineOption } from '$lib/apis/images';
 	import { resolveMachineTarget } from '$lib/apis/machines';
 	import type { MachineContext } from '$lib/types';
-	import { estimateRequestTokens, getContextBreakdown } from '$lib/utils/contextUsage';
+	import {
+		estimateRequestTokens,
+		getContextBreakdown,
+		captureUsageAnchor,
+		throttleWhileBusy
+	} from '$lib/utils/contextUsage';
 	import { resolveLocalizedFunction } from '$lib/utils/localizedContent';
 	import { functions as localizedFunctions } from '$lib/stores';
 	import DOMPurify from 'dompurify';
@@ -198,6 +203,8 @@
 
 	export let autoScroll = false;
 	export let generating = false;
+	// A reply in this chat is still arriving.
+	export let streaming = false;
 
 	export let atSelectedModel: Model | undefined = undefined;
 	export let selectedModels: string[];
@@ -646,10 +653,31 @@
 		}, 1600);
 	};
 
+	// While a reply streams, re-estimate at most twice a second. Another chat, branch or measurement
+	// updates at once; each history change still takes the baseline the estimate would (captureUsageAnchor).
+	let localContextUsage: ReturnType<typeof getLocalContextUsage> = null;
+	let localUsageKey = '';
+	let localUsageTokens = 0;
+	const localUsage = throttleWhileBusy(
+		getLocalContextUsage,
+		(value) => (localContextUsage = value)
+	);
+	onDestroy(localUsage.cancel);
+	$: if (contextCompactionMode !== 'v2' && !contextUsage && history?.currentId) {
+		const key = `${chatId}:${history.currentId}`;
+		const reported = captureUsageAnchor(createMessagesList(history, history.currentId));
+		const sameScope = key === localUsageKey && reported === localUsageTokens;
+		localUsageKey = key;
+		localUsageTokens = reported;
+		localUsage.run((streaming || generating) && sameScope, history, $settings?.system ?? '');
+	} else {
+		localUsageKey = '';
+		localUsageTokens = 0;
+		localUsage.cancel();
+		localContextUsage = null;
+	}
 	$: statusContextUsage =
-		contextCompactionMode === 'v2'
-			? contextUsage
-			: (contextUsage ?? getLocalContextUsage(history, $settings?.system ?? ''));
+		contextCompactionMode === 'v2' ? contextUsage : (contextUsage ?? localContextUsage);
 	const statusUsageStore = writable<any>(null);
 	$: statusUsageStore.set(statusContextUsage);
 	const getCommand = () => {

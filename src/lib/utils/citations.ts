@@ -17,6 +17,8 @@ const getSavedNumber = (source: any, index: number): number | null => {
  */
 export const getCitations = (sources: any[] | null | undefined) => {
 	const citations: any[] = [];
+	// Indexes the same objects by id, so grouping stays linear while order is unchanged
+	const citationsById = new Map<string, any>();
 
 	for (const source of sources ?? []) {
 		if (!source || Object.keys(source).length === 0) {
@@ -28,7 +30,7 @@ export const getCitations = (sources: any[] | null | undefined) => {
 			const distance = source.distances?.[index];
 			const id = getDocumentId(source, index);
 
-			const existing = citations.find((citation) => citation.id === id);
+			const existing = citationsById.get(id);
 			if (existing) {
 				existing.document.push(document);
 				existing.metadata.push(metadata);
@@ -47,7 +49,7 @@ export const getCitations = (sources: any[] | null | undefined) => {
 				_source = { ..._source, name: metadata?.external ? _source?.name : id, url: id };
 			}
 
-			citations.push({
+			const citation = {
 				id,
 				number: getSavedNumber(source, index) ?? citations.length + 1,
 				title: metadata?.name || _source.name || id,
@@ -57,7 +59,9 @@ export const getCitations = (sources: any[] | null | undefined) => {
 				distances: [distance],
 				// Each document's numbered paragraphs, cited as [number#paragraph]
 				paragraphs: [source.paragraphs?.[index] ?? []]
-			});
+			};
+			citations.push(citation);
+			citationsById.set(id, citation);
 		});
 	}
 
@@ -304,17 +308,19 @@ export const getCarriedSources = (
 
 				const metadata = source.metadata?.[index];
 				const distance = source.distances?.[index];
-				found.set(number, [
-					...(found.get(number) ?? []),
-					{
-						source: source.source,
-						document: [document],
-						metadata: [metadata ?? {}],
-						distances: distance !== undefined ? [distance] : [],
-						citation_ids: [number],
-						paragraphs: [source.paragraphs?.[index] ?? []]
-					}
-				]);
+				let list = found.get(number);
+				if (!list) {
+					list = [];
+					found.set(number, list);
+				}
+				list.push({
+					source: source.source,
+					document: [document],
+					metadata: [metadata ?? {}],
+					distances: distance !== undefined ? [distance] : [],
+					citation_ids: [number],
+					paragraphs: [source.paragraphs?.[index] ?? []]
+				});
 			});
 		}
 		// When several turns hold a source, the latest is the copy the model saw last.

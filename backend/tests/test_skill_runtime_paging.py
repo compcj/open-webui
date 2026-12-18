@@ -269,7 +269,9 @@ def test_view_can_refresh_current_turn_loaded_or_selected_skill(skill_tools, ava
     assert result['version_id'] == 'v1' and result['offset'] == 0
 
 
-def test_terminal_search_pages_share_fingerprint_and_reject_changed_source(skill_tools):
+# Machine skill IDs keep the skill name's case, under the current and the former prefix.
+@pytest.mark.parametrize('skill_id', ['terminal:demo', 'machine:Demo-Skill'])
+def test_terminal_search_pages_share_fingerprint_and_reject_changed_source(skill_tools, skill_id):
     import hashlib
     import ntpath
     import posixpath
@@ -304,15 +306,15 @@ def test_terminal_search_pages_share_fingerprint_and_reject_changed_source(skill
     terminal.load_machine_skill = scope['load_machine_skill']
     terminal.get_machine_skill = scope['get_machine_skill']
     ctx = context()
-    ctx['__metadata__']['view_skill_ids'] = ['terminal:demo']
-    first = json.loads(asyncio.run(skill_tools.view_skill('terminal:demo', **ctx)))
-    search = json.loads(asyncio.run(skill_tools.grep_skill_files('terminal:demo', 'hit', **ctx)))
+    ctx['__metadata__']['view_skill_ids'] = [skill_id]
+    first = json.loads(asyncio.run(skill_tools.view_skill(skill_id, **ctx)))
+    search = json.loads(asyncio.run(skill_tools.grep_skill_files(skill_id, 'hit', **ctx)))
     match = search['matches'][0]
-    page = json.loads(asyncio.run(skill_tools.read_skill_file('terminal:demo', 'SKILL.md', match['offset'], **ctx)))
+    page = json.loads(asyncio.run(skill_tools.read_skill_file(skill_id, 'SKILL.md', match['offset'], **ctx)))
     assert first['fingerprint'] == search['fingerprint'] == page['fingerprint']
     assert page['content'] == 'hit' and match['offset'] == content.index('hit')
     reader.return_value = {'content': 'changed hit'}
-    failed = json.loads(asyncio.run(skill_tools.grep_skill_files('terminal:demo', 'hit', **ctx)))
+    failed = json.loads(asyncio.run(skill_tools.grep_skill_files(skill_id, 'hit', **ctx)))
     assert 'Skill changed while reading' in failed['error']
 
 

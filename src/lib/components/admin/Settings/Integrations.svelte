@@ -247,6 +247,8 @@
 	};
 
 	onMount(async () => {
+		// Register before any await: onDestroy can run while the requests below are pending.
+		$socket?.on('events', machinesChanged);
 		connectionsConfig = await getConnectionsConfig(localStorage.token).catch(() => null);
 		if (!connectionsConfig) toast.error($i18n.t('Failed to load connections'));
 		try {
@@ -260,7 +262,6 @@
 		} catch (error) {
 			toast.error(`${error}`);
 		}
-		$socket?.on('events', machinesChanged);
 
 		const [serverRes, machineRes] = await Promise.all([
 			getToolServerConnections(localStorage.token).catch(() => null),

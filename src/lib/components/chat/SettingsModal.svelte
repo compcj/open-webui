@@ -41,8 +41,6 @@
 	import KeyCommand from '../icons/KeyCommand.svelte';
 	import StatUp from '../icons/StatUp.svelte';
 	import AdminTabIcon from '$lib/components/admin/Settings/AdminTabIcon.svelte';
-	import Connections from './Settings/Connections.svelte';
-	import Integrations from './Settings/Integrations.svelte';
 	import Link from '../icons/Link.svelte';
 	import WrenchAlt from '../icons/WrenchAlt.svelte';
 
@@ -1257,19 +1255,23 @@
 						{saveSettings}
 					/>{/await}
 			{:else if selectedTab === 'connections'}
-				<Connections
-					saveSettings={async (updated: Record<string, any>) => {
-						await saveSettings(updated);
-						toast.success($i18n.t('Settings saved successfully!'));
-					}}
-				/>
+				{#await import('./Settings/Connections.svelte') then { default: Connections }}
+					<Connections
+						saveSettings={async (updated: Record<string, any>) => {
+							await saveSettings(updated);
+							toast.success($i18n.t('Settings saved successfully!'));
+						}}
+					/>
+				{/await}
 			{:else if selectedTab === 'tools'}
-				<Integrations
-					saveSettings={async (updated: Record<string, any>) => {
-						await saveSettings(updated);
-						toast.success($i18n.t('Settings saved successfully!'));
-					}}
-				/>
+				{#await import('./Settings/Integrations.svelte') then { default: Integrations }}
+					<Integrations
+						saveSettings={async (updated: Record<string, any>) => {
+							await saveSettings(updated);
+							toast.success($i18n.t('Settings saved successfully!'));
+						}}
+					/>
+				{/await}
 			{:else if selectedTab === 'personalization'}
 				{#await import('./Settings/Personalization.svelte') then { default: Personalization }}
 					<Personalization

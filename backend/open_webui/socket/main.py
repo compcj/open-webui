@@ -111,7 +111,8 @@ async def get_authorized_chat_session_ids(room, skip_sid=None, chat_id=None):
         if sid in skipped or sid not in LOCAL_AUTHENTICATED_SIDS:
             continue
         try:
-            session = await get_socket_session_user(sid)
+            # Presence publication holds the chat lock that disconnect cleanup needs.
+            session = await get_socket_session_user(sid, wait_for_disconnect=False)
             if not session:
                 continue
             reader = await Users.get_user_by_id(session['id'])

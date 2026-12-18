@@ -1,6 +1,7 @@
 """Automation actions use the current tool catalog, expiry and Agent execution context."""
 
 import asyncio
+import json
 import os
 import shutil
 from types import SimpleNamespace
@@ -39,6 +40,8 @@ def operation(monkeypatch):
         monkeypatch.setattr(automations, 'AsyncMonty', monty)
     tool = {'namespace': 'server', 'name': 'read', 'source': {'type': 'mcp', 'name': 'read', 'server_id': 'server'}}
     action = {'code': 'await call_tool("server.read", {})', 'model_id': 'm', 'tools': [tool]}
+    automation = SimpleNamespace(id='test', state={}, data={'action': action, 'triggers': []})
+    monkeypatch.setattr(automations.Automations, 'get_by_id', AsyncMock(return_value=automation))
     return SimpleNamespace(
         client=client,
         specs=specs,
@@ -46,7 +49,7 @@ def operation(monkeypatch):
         connect=connect,
         action=action,
         user=SimpleNamespace(model_dump=lambda: {}, timezone=None),
-        automation=SimpleNamespace(id='test', state={}, data={'action': action, 'triggers': []}),
+        automation=automation,
     )
 
 
@@ -69,6 +72,86 @@ async def test_mcp_action_revalidates_both_live_catalogs(operation, removed):
         assert (await run).state == 12
         operation.client.call_tool_raw.assert_awaited_once_with('read', {})
     operation.client.disconnect.assert_awaited_once()
+
+
+def run_twice(monkeypatch, between):
+    """A program that calls the tool, lets `between` change things, then calls it again."""
+    from open_webui.utils import automations
+
+    async def feed_run(code, *, external_lookup, **kwargs):
+        await external_lookup['call_tool']('server.read', {})
+        between()
+        return await external_lookup['call_tool']('server.read', {})
+
+    monty = MagicMock()
+    pool = monty.return_value.__aenter__.return_value
+    pool.checkout = MagicMock()
+    pool.checkout.return_value.__aenter__.return_value.feed_run = feed_run
+    monkeypatch.setattr(automations, 'AsyncMonty', monty)
+
+
+def revoke(operation, monkeypatch, change):
+    """Apply one owner or administrator change to the live automation and settings."""
+    from open_webui.utils import automations
+
+    # Saving may normalize the model ID; that alone changes no grant.
+    edited = {**operation.action, 'model_id': 'normalized'}
+    edited.update(
+        {
+            'tools': {'tools': []},
+            'code': {'code': 'pass'},
+            'type': {'type': 'prompt'},
+            'machine': {'machine': {'server_id': 'other'}},
+        }.get(change, {})
+    )
+    current = SimpleNamespace(data={'action': edited})
+    automations.Automations.get_by_id.return_value = None if change == 'deleted' else current
+    monkeypatch.setattr(automations.Config, 'get', AsyncMock(side_effect=lambda key, *_: key != change))
+
+
+CHANGES = ['tools', 'code', 'type', 'machine', 'deleted', 'automations.enable', 'automations.code.enable']
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize('change', CHANGES)
+async def test_running_code_rechecks_live_grants_before_each_call(operation, monkeypatch, change):
+    from open_webui.utils import automations
+
+    # The owner edits or disables the automation after the program's first call.
+    run_twice(monkeypatch, lambda: revoke(operation, monkeypatch, change))
+    with pytest.raises(ValueError, match='turned off while running'):
+        await automations.execute_automation_code(operation.request, operation.user, operation.automation, 'manual')
+    assert operation.client.call_tool_raw.await_count == 1
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize('change', CHANGES)
+async def test_revocation_while_connecting_stops_the_call(operation, monkeypatch, change):
+    from open_webui.utils import automations
+    from pydantic_monty import MontyRuntimeError
+
+    connected = operation.connect.return_value
+
+    async def connect(*args):
+        # The grant changes while the MCP server connects and lists its tools.
+        revoke(operation, monkeypatch, change)
+        return connected
+
+    operation.connect.side_effect = connect
+    with pytest.raises((ValueError, MontyRuntimeError), match='turned off while running'):
+        await automations.execute_automation_code(operation.request, operation.user, operation.automation, 'manual')
+    operation.client.call_tool_raw.assert_not_awaited()
+    operation.client.disconnect.assert_awaited_once()
+
+
+@pytest.mark.asyncio
+async def test_running_code_keeps_calling_when_only_the_model_id_was_normalized(operation, monkeypatch):
+    from open_webui.utils import automations
+
+    run_twice(monkeypatch, lambda: revoke(operation, monkeypatch, 'model_id'))
+    run = automations.execute_automation_code(operation.request, operation.user, operation.automation, 'manual')
+    assert (await run).state == 12
+    assert operation.client.call_tool_raw.await_count == 2
 
 
 @pytest.mark.asyncio
@@ -561,5 +644,372 @@ async def test_stale_schedule_write_cannot_restore_owner_tool_grants(monkeypatch
             assert await automations.Automations.update_by_id('a', form, 3, db=db, expected=snapshot) is None
         async with sessions() as db:
             assert (await db.get(Automation, 'a')).data == latest
+    finally:
+        await engine.dispose()
+
+
+@pytest.mark.asyncio
+async def test_builtin_update_writes_only_over_the_version_it_checked(monkeypatch):
+    from open_webui.models import automations as models
+    from open_webui.models import users
+    from open_webui.tools import builtin
+    from open_webui.utils import automations as jobs
+
+    saved = models.AutomationModel(
+        id='a',
+        user_id='owner',
+        name='job',
+        data={'triggers': [], 'action': {'type': 'prompt', 'prompt': 'p', 'model_id': 'm', 'tools': ['t']}},
+        is_active=True,
+        created_at=1,
+        updated_at=1,
+    )
+    monkeypatch.setattr(users.Users, 'get_user_by_id', AsyncMock(return_value=SimpleNamespace(timezone=None)))
+    monkeypatch.setattr(models.Automations, 'get_by_id', AsyncMock(return_value=saved))
+    # Another session replaced the action meanwhile, so the conditional write refuses.
+    monkeypatch.setattr(models.Automations, 'update_by_id', AsyncMock(return_value=None))
+    monkeypatch.setattr(jobs, 'schedule_next_run', AsyncMock(return_value=None))
+    result = await builtin.manage_automation(
+        'update', id='a', automation={'name': 'renamed'}, __request__=object(), __user__={'id': 'owner'}
+    )
+    assert 'changed meanwhile' in result
+    assert models.Automations.update_by_id.await_args.kwargs['expected'] is saved
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize('unchanged', [True, False])
+async def test_builtin_create_keeps_an_automation_edited_during_its_first_run(monkeypatch, unchanged):
+    from open_webui.models import automations as models
+    from open_webui.models import users
+    from open_webui.routers import automations as router
+    from open_webui.tools import builtin
+    from open_webui.utils import automations as jobs
+
+    action = {'type': 'code', 'code': 'pass', 'model_id': 'm', 'tools': []}
+    created = models.AutomationModel(
+        id='a',
+        user_id='owner',
+        name='job',
+        data={'triggers': [], 'action': action},
+        is_active=True,
+        created_at=1,
+        updated_at=1,
+    )
+    monkeypatch.setattr(users.Users, 'get_user_by_id', AsyncMock(return_value=SimpleNamespace(timezone=None)))
+    monkeypatch.setattr(router, 'check_automation_limits', AsyncMock())
+    monkeypatch.setattr(builtin, '_automation_action', AsyncMock(return_value=action))
+    monkeypatch.setattr(jobs, 'schedule_next_run', AsyncMock(return_value=None))
+    monkeypatch.setattr(models.Automations, 'insert', AsyncMock(return_value=created))
+    # The conditional delete refuses once the owner has edited the new automation.
+    monkeypatch.setattr(models.Automations, 'delete', AsyncMock(return_value=unchanged))
+    monkeypatch.setattr(jobs, 'execute_automation_code', AsyncMock(side_effect=ValueError('stopped')))
+    result = await builtin.manage_automation(
+        'create',
+        automation={'name': 'job', 'action': {'type': 'code', 'code': 'pass'}},
+        __request__=object(),
+        __user__={'id': 'owner'},
+    )
+    assert models.Automations.delete.await_args.kwargs['expected'] is created
+    assert ('nothing was saved' in result) is unchanged
+    assert ('so it was kept' in result) is not unchanged
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize('change', [None, 'edit', 'finished', 'shared'])
+async def test_conditional_delete_and_save_refuse_a_changed_automation(monkeypatch, tmp_path, change):
+    from open_webui.internal import db as database
+
+    monkeypatch.setattr(database, 'DATABASE_ENABLE_SESSION_SHARING', True)
+    from sqlalchemy.ext.asyncio import async_sessionmaker, create_async_engine
+    from open_webui.models import automations
+    from open_webui.models.access_grants import AccessGrant
+    from open_webui.models.automations import Automation, AutomationModel
+    from open_webui.models.notifications import Notification
+
+    engine = create_async_engine(f'sqlite+aiosqlite:///{(tmp_path / "conditional.db").as_posix()}')
+    sessions = async_sessionmaker(engine, expire_on_commit=False)
+    data = {'action': {'type': 'code', 'tools': []}, 'triggers': []}
+    try:
+        async with engine.begin() as conn:
+            for model in (Automation, AccessGrant, Notification):
+                await conn.run_sync(model.__table__.create)
+        async with sessions() as db:
+            row = Automation(id='a', user_id='owner', name='job', created_at=1, updated_at=1, data=data, is_active=True)
+            db.add(row)
+            await db.commit()
+            snapshot = AutomationModel.model_validate(row)
+            async with sessions() as other:
+                current = await other.get(Automation, 'a')
+                if change == 'edit':
+                    current.data = {**data, 'action': {**data['action'], 'code': 'pass'}}
+                    current.updated_at = 2
+                if change == 'finished':
+                    # A code run that returned done turns it off without counting as an edit.
+                    current.is_active = False
+                    current.next_run_at = None
+                if change == 'shared':
+                    # Sharing saves grants without touching the automation's row.
+                    other.add(
+                        AccessGrant(
+                            id='g',
+                            resource_type='automation',
+                            resource_id='a',
+                            principal_type='user',
+                            principal_id='friend',
+                            permission='read',
+                            created_at=1,
+                        )
+                    )
+                await other.commit()
+            form = SimpleNamespace(
+                name='renamed',
+                data=SimpleNamespace(model_dump=lambda: data),
+                meta=None,
+                folder_id=None,
+                expires_at=None,
+                is_active=True,
+            )
+            updated = await automations.Automations.update_by_id('a', form, 3, db=db, expected=snapshot)
+            assert (updated is None) is (change in ('edit', 'finished'))
+        async with sessions() as db:
+            assert (await db.get(Automation, 'a')).is_active is (change != 'finished')
+        if change != 'finished':
+            async with sessions() as db:
+                assert await automations.Automations.delete('a', db=db, expected=updated or snapshot) is (
+                    change is None
+                )
+            async with sessions() as db:
+                assert (await db.get(Automation, 'a') is None) is (change is None)
+    finally:
+        await engine.dispose()
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize('active,change', [(True, None), (True, 'finished'), (False, None), (False, 'edit')])
+async def test_conditional_toggle_flips_only_the_version_it_checked(monkeypatch, tmp_path, active, change):
+    from open_webui.internal import db as database
+
+    monkeypatch.setattr(database, 'DATABASE_ENABLE_SESSION_SHARING', True)
+    from sqlalchemy.ext.asyncio import async_sessionmaker, create_async_engine
+    from open_webui.models import automations
+    from open_webui.models.automations import Automation, AutomationModel
+
+    engine = create_async_engine(f'sqlite+aiosqlite:///{(tmp_path / "toggle.db").as_posix()}')
+    sessions = async_sessionmaker(engine, expire_on_commit=False)
+    data = {'action': {'type': 'code', 'tools': []}, 'triggers': [{'type': 'schedule', 'rrule': 'FREQ=DAILY'}]}
+    try:
+        async with engine.begin() as conn:
+            await conn.run_sync(Automation.__table__.create)
+        async with sessions() as db:
+            row = Automation(
+                id='a', user_id='owner', name='job', created_at=1, updated_at=1, data=data, is_active=active
+            )
+            db.add(row)
+            await db.commit()
+            snapshot = AutomationModel.model_validate(row)
+            async with sessions() as other:
+                current = await other.get(Automation, 'a')
+                if change == 'finished':
+                    # A code run that returned done turns it off without counting as an edit.
+                    current.is_active = False
+                if change == 'edit':
+                    # The owner removed the schedules of the paused automation.
+                    current.data = {**data, 'triggers': []}
+                    current.updated_at = 2
+                await other.commit()
+            toggled = await automations.Automations.toggle('a', 5, db=db, expected=snapshot)
+            assert (toggled is None) is (change is not None)
+        async with sessions() as db:
+            stored = await db.get(Automation, 'a')
+            # A pause never turns a finished run back on; a resume never revives removed schedules.
+            assert stored.is_active is (not active if change is None else active and change != 'finished')
+            assert stored.next_run_at == (5 if change is None and not active else None)
+            assert stored.data['triggers'] == ([] if change == 'edit' else data['triggers'])
+    finally:
+        await engine.dispose()
+
+
+@pytest.mark.asyncio
+async def test_builtin_pause_refuses_when_the_automation_changed(monkeypatch):
+    from open_webui.models import automations as models
+    from open_webui.models import users
+    from open_webui.tools import builtin
+    from open_webui.utils import automations as jobs
+
+    saved = models.AutomationModel(
+        id='a',
+        user_id='owner',
+        name='job',
+        data={'triggers': [], 'action': {'type': 'code', 'code': 'pass', 'model_id': 'm', 'tools': []}},
+        is_active=True,
+        created_at=1,
+        updated_at=1,
+    )
+    monkeypatch.setattr(models.Automations, 'get_by_id', AsyncMock(return_value=saved))
+    # The conditional toggle refuses: a run finished, or the owner edited it, after the read.
+    monkeypatch.setattr(models.Automations, 'toggle', AsyncMock(return_value=None))
+    monkeypatch.setattr(users.Users, 'get_user_by_id', AsyncMock(return_value=SimpleNamespace(timezone=None)))
+    monkeypatch.setattr(jobs, 'schedule_next_run', AsyncMock(return_value=None))
+    result = await builtin.manage_automation(
+        'update', id='a', automation={'is_active': False}, __request__=object(), __user__={'id': 'owner'}
+    )
+    assert 'changed meanwhile' in json.loads(result)['error']
+    assert models.Automations.toggle.await_args.kwargs['expected'] is saved
+
+
+@pytest.mark.asyncio
+async def test_builtin_edit_with_pause_is_one_conditional_write(monkeypatch):
+    from open_webui.models import automations as models
+    from open_webui.models import users
+    from open_webui.tools import builtin
+    from open_webui.utils import automations as jobs
+
+    def version(name, active):
+        return models.AutomationModel(
+            id='a',
+            user_id='owner',
+            name=name,
+            data={'triggers': [], 'action': {'type': 'prompt', 'prompt': 'p', 'model_id': 'm', 'tools': []}},
+            is_active=active,
+            created_at=1,
+            updated_at=1,
+        )
+
+    saved = version('job', True)
+    monkeypatch.setattr(models.Automations, 'get_by_id', AsyncMock(return_value=saved))
+    monkeypatch.setattr(models.Automations, 'update_by_id', AsyncMock(return_value=version('renamed', False)))
+    monkeypatch.setattr(models.Automations, 'toggle', AsyncMock())
+    monkeypatch.setattr(users.Users, 'get_user_by_id', AsyncMock(return_value=SimpleNamespace(timezone=None)))
+    monkeypatch.setattr(jobs, 'schedule_next_run', AsyncMock(return_value=5))
+    result = await builtin.manage_automation(
+        'update',
+        id='a',
+        automation={'name': 'renamed', 'is_active': False},
+        __request__=object(),
+        __user__={'id': 'owner'},
+    )
+    assert json.loads(result)['is_active'] is False
+    # No second write that could act on a version nobody checked.
+    models.Automations.toggle.assert_not_awaited()
+    form, next_run = models.Automations.update_by_id.await_args.args[1:3]
+    assert form.is_active is False and next_run is None
+    assert models.Automations.update_by_id.await_args.kwargs['expected'] is saved
+
+
+def _paused_prompt_automation(models):
+    return models.AutomationModel(
+        id='a',
+        user_id='owner',
+        name='job',
+        data={'triggers': [], 'action': {'type': 'prompt', 'prompt': 'p', 'model_id': 'm', 'tools': []}},
+        is_active=False,
+        created_at=1,
+        updated_at=1,
+    )
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize('active', [True, False])
+async def test_builtin_edit_with_next_run_is_one_conditional_write(monkeypatch, active):
+    from open_webui.models import automations as models
+    from open_webui.models import users
+    from open_webui.tools import builtin
+    from open_webui.utils import automations as jobs
+
+    saved = _paused_prompt_automation(models)
+    written = saved.model_copy(update={'name': 'renamed', 'is_active': active})
+    monkeypatch.setattr(models.Automations, 'get_by_id', AsyncMock(return_value=saved))
+    monkeypatch.setattr(models.Automations, 'update_by_id', AsyncMock(return_value=written))
+    for name in ('toggle', 'set_target_ref', 'update_state_by_id'):
+        monkeypatch.setattr(models.Automations, name, AsyncMock())
+    monkeypatch.setattr(users.Users, 'get_user_by_id', AsyncMock(return_value=SimpleNamespace(timezone=None)))
+    monkeypatch.setattr(jobs, 'schedule_next_run', AsyncMock(return_value=5))
+    monkeypatch.setattr(jobs, 'schedule_next_run_at', AsyncMock(return_value=7))
+    result = await builtin.manage_automation(
+        'update',
+        id='a',
+        automation={'name': 'renamed', 'is_active': active, 'next_run_at': '2h'},
+        __request__=object(),
+        __user__={'id': 'owner'},
+    )
+    assert json.loads(result)['is_active'] is active
+    # Resuming takes effect with the asked-for next run in the same write; a pause has none. Nothing
+    # is written afterwards, so a run in between sees neither a half-applied resume nor stale state.
+    form, next_run = models.Automations.update_by_id.await_args.args[1:3]
+    assert form.is_active is active and next_run == (7 if active else None)
+    assert models.Automations.update_by_id.await_args.kwargs['expected'] is saved
+    for name in ('toggle', 'set_target_ref', 'update_state_by_id'):
+        getattr(models.Automations, name).assert_not_awaited()
+
+
+@pytest.mark.asyncio
+async def test_builtin_invalid_next_run_saves_nothing(monkeypatch):
+    from open_webui.models import automations as models
+    from open_webui.models import users
+    from open_webui.tools import builtin
+    from open_webui.utils import automations as jobs
+
+    monkeypatch.setattr(models.Automations, 'get_by_id', AsyncMock(return_value=_paused_prompt_automation(models)))
+    monkeypatch.setattr(models.Automations, 'update_by_id', AsyncMock())
+    monkeypatch.setattr(users.Users, 'get_user_by_id', AsyncMock(return_value=SimpleNamespace(timezone=None)))
+    monkeypatch.setattr(jobs, 'schedule_next_run', AsyncMock(return_value=5))
+    monkeypatch.setattr(jobs, 'schedule_next_run_at', AsyncMock(side_effect=ValueError('in the past')))
+    result = await builtin.manage_automation(
+        'update',
+        id='a',
+        automation={'name': 'renamed', 'is_active': True, 'next_run_at': '0s'},
+        __request__=object(),
+        __user__={'id': 'owner'},
+    )
+    assert 'Invalid next_run_at' in json.loads(result)['error']
+    models.Automations.update_by_id.assert_not_awaited()
+
+
+@pytest.mark.asyncio
+async def test_conditional_save_points_prompts_at_the_asked_chat_in_the_same_write(monkeypatch, tmp_path):
+    from open_webui.internal import db as database
+
+    monkeypatch.setattr(database, 'DATABASE_ENABLE_SESSION_SHARING', True)
+    from sqlalchemy.ext.asyncio import async_sessionmaker, create_async_engine
+    from open_webui.models import automations
+    from open_webui.models.automations import Automation, AutomationModel
+
+    previous = {
+        'triggers': [],
+        'action': {'type': 'prompt', 'prompt': 'old', 'target': {'type': 'chat', 'new_chat': False, 'chat_id': 'old'}},
+    }
+    edited = {
+        'triggers': [],
+        'action': {'type': 'prompt', 'prompt': 'new', 'target': {'type': 'chat', 'new_chat': False, 'chat_id': None}},
+    }
+    engine = create_async_engine(f'sqlite+aiosqlite:///{(tmp_path / "target.db").as_posix()}')
+    sessions = async_sessionmaker(engine, expire_on_commit=False)
+    try:
+        async with engine.begin() as conn:
+            await conn.run_sync(Automation.__table__.create)
+        async with sessions() as db:
+            row = Automation(
+                id='a', user_id='owner', name='job', created_at=1, updated_at=1, data=previous, is_active=False
+            )
+            db.add(row)
+            await db.commit()
+            snapshot = AutomationModel.model_validate(row)
+            form = SimpleNamespace(
+                name='job',
+                data=SimpleNamespace(model_dump=lambda: edited),
+                meta={},
+                folder_id=None,
+                expires_at=None,
+                is_active=True,
+            )
+            written = await automations.Automations.update_by_id(
+                'a', form, 9, db=db, expected=snapshot, target_chat_id='asked'
+            )
+        assert written.is_active and written.next_run_at == 9
+        assert written.data['action']['target']['chat_id'] == 'asked'
+        async with sessions() as db:
+            stored = await db.get(Automation, 'a')
+            assert stored.is_active and stored.data['action']['target']['chat_id'] == 'asked'
+            assert stored.data['action']['prompt'] == 'new'
     finally:
         await engine.dispose()

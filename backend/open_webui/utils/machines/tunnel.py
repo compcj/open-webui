@@ -239,6 +239,10 @@ class Tunnel:
                 await self.send(stream, 'error', message='Open WebUI could not answer')
         finally:
             self.streams.pop(stream, None)
+            # The one reader may be waiting to queue more of this unread request: never leave it
+            # blocked on a full queue, which would stall every other stream on the tunnel.
+            while queue is not None and not queue.empty():
+                queue.get_nowait()
 
 
 async def get_tunnel(request, user, metadata):

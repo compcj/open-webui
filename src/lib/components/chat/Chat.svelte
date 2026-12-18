@@ -16,7 +16,9 @@
 	import {
 		estimateRequestTokens,
 		captureUsageCheckpoint,
-		getContextBreakdown
+		getContextBreakdown,
+		captureUsageAnchor,
+		throttleWhileBusy
 	} from '$lib/utils/contextUsage';
 	import { v4 as uuidv4 } from 'uuid';
 	import { toast } from 'svelte-sonner';
@@ -225,7 +227,6 @@
 	import DeleteConfirmDialog from '../common/ConfirmDialog.svelte';
 	import WebSearchConfirmDialog from '../common/ConfirmDialog.svelte';
 	import Placeholder from './Placeholder.svelte';
-	import Team from '$lib/components/teams/Team.svelte';
 	import FilesOverlay from './MessageInput/FilesOverlay.svelte';
 	import NotificationToast from '../NotificationToast.svelte';
 	import Spinner from '../common/Spinner.svelte';
@@ -744,11 +745,37 @@
 		atSelectedModel?.id ?? selectedModels.find((id) => id),
 		$models ?? []
 	);
+	// While a reply streams, re-estimate at most twice a second. A new branch, model or measurement
+	// updates at once; each history change still takes the baseline the estimate would (captureUsageAnchor).
+	let legacyContextUsage: ReturnType<typeof getContextUsage> = null;
+	let legacyUsageKey = '';
+	let legacyUsageTokens = 0;
+	const legacyUsage = throttleWhileBusy(getContextUsage, (value) => (legacyContextUsage = value));
+	onDestroy(legacyUsage.cancel);
+	$: if (contextCompactionMode === 'legacy' && history?.currentId) {
+		const key = `${history.currentId}:${contextUsageModelId}:${contextThreshold ?? ''}:${contextWindow ?? ''}`;
+		const reported = captureUsageAnchor(createMessagesList(history, history.currentId));
+		const sameScope = key === legacyUsageKey && reported === legacyUsageTokens;
+		legacyUsageKey = key;
+		legacyUsageTokens = reported;
+		legacyUsage.run(
+			streaming && sameScope,
+			history,
+			$settings?.system ?? '',
+			contextThreshold,
+			contextWindow
+		);
+	} else {
+		legacyUsageKey = '';
+		legacyUsageTokens = 0;
+		legacyUsage.cancel();
+		legacyContextUsage = null;
+	}
 	$: contextUsage = selectContextUsage(
 		contextCompactionMode,
 		contextUsageModelId,
 		serverContextUsage,
-		getContextUsage(history, $settings?.system ?? '', contextThreshold, contextWindow),
+		legacyContextUsage,
 		history.currentId
 	);
 	$: embeddedHeaderTitle = embeddedTitle || $chatTitle || $i18n.t('Chat');
@@ -8086,7 +8113,10 @@
 			>
 				<!-- An empty new chat keeps its input on screen while it sets itself up. -->
 				{#if mainTeamId}
-					<Team id={mainTeamId} tabbed={fullWidthTabs} />
+					<!-- Teams are off by default, so their UI loads only when a team is shown. -->
+					{#await import('$lib/components/teams/Team.svelte') then { default: Team }}
+						<Team id={mainTeamId} tabbed={fullWidthTabs} />
+					{/await}
 				{:else if loading && (embedded || location.pathname.startsWith('/c/') || history.currentId)}
 					{#if !fullWidthTabs && !embeddedCollapsed}
 						<div class="flex items-center justify-center h-full w-full">
@@ -8248,7 +8278,7 @@
 								{$i18n.t('Agent is offline. Reconnect its terminal or choose another model.')}
 							</div>
 						{/if}
-						{#if (!embedded && $settings?.landingPageMode === 'chat' && !$selectedFolder) || (!contextOnly && createMessagesList(history, history.currentId).length > 0)}
+						{#if (!embedded && $settings?.landingPageMode === 'chat' && !$selectedFolder) || (!contextOnly && history.currentId != null && history.messages?.[history.currentId] !== undefined)}
 							<div
 								class=" pb-2.5 flex flex-col justify-between w-full flex-auto overflow-auto h-0 max-w-full z-10 scrollbar-hidden"
 								class:hidden={embeddedCollapsed}
@@ -8398,6 +8428,7 @@
 										{toolApprovalMode}
 										onToolApprovalModeChange={handleToolApprovalModeChange}
 										{generating}
+										{streaming}
 										{stopResponse}
 										{createMessagePair}
 										{onUpload}
@@ -8549,6 +8580,7 @@
 										{toolApprovalMode}
 										onToolApprovalModeChange={handleToolApprovalModeChange}
 										{generating}
+										{streaming}
 										{stopResponse}
 										{createMessagePair}
 										{onUpload}

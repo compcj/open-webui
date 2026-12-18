@@ -422,3 +422,97 @@ def test_flat_branch_only_raw_output_requires_matching_history_identity(database
                 assert not rows[cid + '-b'].output
     finally:
         engine.dispose()
+
+
+def test_mixed_branch_ancestry_stops_and_a_stale_list_stays_deleted(database, tmp_path):
+    migrate(database, 'a133d11e0001', tmp_path)
+    engine = sa.create_engine(database)
+    # The previous fork deleted messages from the map and their rows but left the list.
+    stale = [{'role': 'user', 'content': 'deleted question'}, {'role': 'assistant', 'content': 'deleted answer'}]
+
+    def entry(mid, role, **parent):
+        return {'id': mid, 'role': role, 'content': mid, **parent}
+
+    chats = {
+        # Rows read a -> b -> c, history c -> b -> a: each is acyclic alone.
+        'c1-mixed': (
+            {
+                'a': entry('a', 'user', parentId='b'),
+                'b': entry('b', 'assistant', parentId='c'),
+                'c': entry('c', 'user'),
+            },
+            [('a', 'user', None), ('b', 'assistant', 'a'), ('c', 'user', 'b')],
+        ),
+        # A ring already in the blob must not hide a new, shorter one.
+        'c2-ring': (
+            {
+                'a': entry('a', 'user', parentId='b'),
+                'b': entry('b', 'assistant', parentId='c'),
+                'c': entry('c', 'user', parentId='a'),
+            },
+            [('a', 'user', None), ('b', 'assistant', 'a')],
+        ),
+        # The revision commits parent_id before parentId; so does the comparison.
+        'c3-key': (
+            {'a': entry('a', 'user', parentId=None, parent_id='b'), 'b': entry('b', 'assistant')},
+            [('a', 'user', None), ('b', 'assistant', 'a')],
+        ),
+        # A parentId that differs from the column is kept in `data` and wins when read back.
+        'c4-data': (
+            {'d': entry('d', 'user'), 'b': entry('b', 'assistant'), 'a': entry('a', 'user', parent_id='d')},
+            [('a', 'user', None), ('b', 'assistant', 'a'), ('d', 'user', None)],
+        ),
+    }
+    try:
+        with engine.begin() as conn:
+            chat, message = table(conn, 'chat'), table(conn, 'chat_message')
+            blobs = {cid: {'history': {'messages': history, 'currentId': 'b'}} for cid, (history, _) in chats.items()}
+            blobs['c0-stale'] = {'history': {'messages': {}}, 'messages': stale}
+            # The legacy list chains d -> b -> a: a commits parent_id d but reads back parentId b.
+            blobs['c4-data'] = {'messages': list(chats['c4-data'][0].values())}
+            for cid, blob in blobs.items():
+                conn.execute(
+                    chat.insert().values(id=cid, title=cid, user_id='owner', chat=blob, created_at=1, updated_at=1)
+                )
+            for cid, (_, rows) in chats.items():
+                for mid, role, parent in rows:
+                    conn.execute(
+                        message.insert().values(
+                            id=f'{cid}-{mid}',
+                            chat_id=cid,
+                            user_id='owner',
+                            role=role,
+                            content=mid,
+                            parent_id=parent,
+                            done=True,
+                            created_at=1,
+                            updated_at=1,
+                        )
+                    )
+            original_rows = stored_rows(conn, 'chat_message')
+        for cid in chats:
+            failure = migrate(database, HEAD, tmp_path, success=False)
+            assert f'Chat {cid} message a: conflicting branch ancestry' in failure.stderr
+            with engine.begin() as conn:
+                assert stored_rows(conn, 'chat_message') == original_rows
+                # Agree with the rows: a is the root.
+                history = {
+                    mid: {key: value for key, value in msg.items() if key not in ('parentId', 'parent_id')}
+                    for mid, msg in chats[cid][0].items()
+                }
+                for mid, _, parent in chats[cid][1]:
+                    history[mid]['parentId'] = parent
+                conn.execute(
+                    chat.update()
+                    .where(chat.c.id == cid)
+                    .values(chat={'history': {'messages': history, 'currentId': 'b'}})
+                )
+        migrate(database, HEAD, tmp_path)
+        with engine.connect() as conn:
+            rows = {r.id: r for r in conn.execute(sa.select(table(conn, 'chat_message')))}
+            assert not [row_id for row_id in rows if row_id.startswith('c0-stale')]
+            assert conn.scalar(sa.select(chat.c.chat).where(chat.c.id == 'c0-stale')) == {}
+            for cid, (_, saved) in chats.items():
+                assert [rows[f'{cid}-{mid}'].parent_id for mid, _, _ in saved] == [parent for _, _, parent in saved]
+    finally:
+        engine.dispose()

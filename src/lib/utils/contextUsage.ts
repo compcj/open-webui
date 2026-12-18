@@ -166,7 +166,8 @@ const applyLatestSummaryCheckpoint = (messages: ContextMessage[]): [ContextMessa
 	return [messages, ''];
 };
 
-export const estimateRequestTokens = (messages: ContextMessage[], system: string): number => {
+// The latest sent message with a usage report: the estimate counts from it. Serializes nothing.
+const findUsageAnchor = (messages: ContextMessage[]) => {
 	const [sentMessages, summary] = applyLatestSummaryCheckpoint(messages);
 	// Growth is measured against the untrimmed reply.
 	const savedMessages = messages.slice(messages.length - sentMessages.length);
@@ -174,15 +175,37 @@ export const estimateRequestTokens = (messages: ContextMessage[], system: string
 		const usageTokens = getUsageTokenCount(
 			sentMessages[idx].usage ?? sentMessages[idx].info?.usage
 		);
-		if (usageTokens) {
-			return (
-				usageTokens +
-				estimateUsageGrowth(savedMessages[idx]) +
-				estimateMessagesTokens(sentMessages.slice(idx + 1))
-			);
-		}
+		if (usageTokens) return { sentMessages, summary, savedMessages, idx, usageTokens };
+	}
+	return { sentMessages, summary, savedMessages, idx: -1, usageTokens: 0 };
+};
+
+export const estimateRequestTokens = (messages: ContextMessage[], system: string): number => {
+	const { sentMessages, summary, savedMessages, idx, usageTokens } = findUsageAnchor(messages);
+	if (idx >= 0) {
+		return (
+			usageTokens +
+			estimateUsageGrowth(savedMessages[idx]) +
+			estimateMessagesTokens(sentMessages.slice(idx + 1))
+		);
 	}
 	return estimateTokens(system) + estimateTokens(summary) + estimateMessagesTokens(sentMessages);
+};
+
+/**
+ * Does what estimateRequestTokens does first, for callers that estimate less often than the
+ * history changes: finds the report it would count from and, on first use, takes its baseline
+ * (see estimateUsageGrowth). Returns that report's token count, so a new measurement (not a
+ * repeated snapshot) can be shown at once.
+ */
+export const captureUsageAnchor = (messages: ContextMessage[]): number => {
+	const { savedMessages, idx, usageTokens } = findUsageAnchor(messages);
+	const message = savedMessages[idx];
+	const usage = message ? (message.usage ?? message.info?.usage) : null;
+	if (usage && typeof usage === 'object' && !usageCheckpoints.has(usage)) {
+		captureUsageCheckpoint(message);
+	}
+	return usageTokens;
 };
 
 export const getContextBreakdown = (messages: ContextMessage[], total: number) => {
@@ -198,4 +221,43 @@ export const getContextBreakdown = (messages: ContextMessage[], total: number) =
 	const tools = Math.round(parts.tools * scale);
 	const summary = Math.round(summaryTokens * scale);
 	return { system, tools, summary, conversation: Math.max(0, total - system - tools - summary) };
+};
+
+/**
+ * Estimating a branch serializes every message, too slow to repeat for each streamed token.
+ * Computes at once when idle; while busy, at most once per `interval` ms, always ending with
+ * the latest input. Callers pass busy = false whenever the chat, branch or model changes.
+ */
+export const throttleWhileBusy = <A extends unknown[], R>(
+	compute: (...args: A) => R,
+	apply: (value: R) => void,
+	interval = 500
+) => {
+	let timer: ReturnType<typeof setTimeout> | null = null;
+	let last = 0;
+	let pending: A | null = null;
+	const flush = () => {
+		timer = null;
+		if (!pending) return;
+		const args = pending;
+		pending = null;
+		last = Date.now();
+		apply(compute(...args));
+	};
+	return {
+		run(busy: boolean, ...args: A) {
+			pending = args;
+			if (!busy) {
+				if (timer) clearTimeout(timer);
+				flush();
+			} else if (!timer) {
+				timer = setTimeout(flush, Math.max(0, interval - (Date.now() - last)));
+			}
+		},
+		cancel() {
+			if (timer) clearTimeout(timer);
+			timer = null;
+			pending = null;
+		}
+	};
 };

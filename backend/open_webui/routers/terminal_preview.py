@@ -612,6 +612,9 @@ async def preview_http(scope, receive, send):
                 if len(pending) > 16 * 1024 * 1024:
                     raise HTTPException(413, 'Preview event exceeds 16 MiB')
                 while match := re.search(rb'\r\n\r\n|\n\n|\r\r', pending):
+                    # One chunk can hold many events: stop at the first one after revocation.
+                    if watcher.done():
+                        watcher.result()
                     event, pending = pending[: match.end()], pending[match.end() :]
                     yield rewrite_preview_body(
                         event, content_type, base, urlsplit(base).path + upstream_prefix, preview_prefix

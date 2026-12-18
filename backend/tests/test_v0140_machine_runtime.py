@@ -150,6 +150,7 @@ async def test_agent_mcp_approves_exactly_once_under_concurrent_retries(bridge, 
         pass
 
     middleware.ToolApprovalRequired = Approval
+    middleware._is_tool_result_error = lambda value: False
     middleware.execute_tool_call = AsyncMock(side_effect=[Approval(), ({}, 'done', {}, 'mcp', False)])
     middleware.process_tool_result = AsyncMock(return_value=('done', [], []))
     monkeypatch.setitem(sys.modules, middleware.__name__, middleware)
@@ -167,6 +168,34 @@ async def test_agent_mcp_approves_exactly_once_under_concurrent_retries(bridge, 
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize(
+    'result,failed',
+    [({'error': 'connection failed'}, True), (({'error': 'HTTP error 503'}, None), True), ('done', False)],
+)
+async def test_mcp_reports_a_failed_tool_as_an_error(bridge, monkeypatch, result, failed):
+    ns, context, user, request, _ = bridge
+    middleware = ModuleType('open_webui.utils.middleware')
+    middleware.ToolApprovalRequired = type('Approval', (Exception,), {})
+    # The real classifier, without importing the application around it.
+    classify = load_functions('utils/middleware.py', {'_is_tool_result_error'}, {'Any': object, 'JSONCodec': json})
+    middleware._is_tool_result_error = classify['_is_tool_result_error']
+    # The executor returns a failure as its result and leaves the call's status unset.
+    middleware.execute_tool_call = AsyncMock(return_value=({}, result, {}, 'mcp', False))
+    # Like the real processing, an external tool's (result, headers) pair is unwrapped to its JSON text.
+    middleware.process_tool_result = AsyncMock(
+        side_effect=lambda request, name, value, *_: (
+            json.dumps(value[0]) if isinstance(value, tuple) else value,
+            [],
+            [],
+        )
+    )
+    monkeypatch.setitem(sys.modules, middleware.__name__, middleware)
+    ns['build_tools'] = AsyncMock(return_value=({'tools': {'edit': {}}}, {'__event_call__': None}, []))
+    body = json.loads((await ns['handle_tools'](request, 'ticket', user)).body)
+    assert body['result']['isError'] is failed
+
+
+@pytest.mark.asyncio
 async def test_mcp_stop_while_refreshing_the_registry_blocks_a_reviewed_effect(bridge, monkeypatch):
     ns, context, user, request, chats = bridge
     middleware = ModuleType('open_webui.utils.middleware')
@@ -175,6 +204,7 @@ async def test_mcp_stop_while_refreshing_the_registry_blocks_a_reviewed_effect(b
         pass
 
     middleware.ToolApprovalRequired = Approval
+    middleware._is_tool_result_error = lambda value: False
     middleware.execute_tool_call = AsyncMock(side_effect=Approval())
     middleware.process_tool_result = AsyncMock()
     monkeypatch.setitem(sys.modules, middleware.__name__, middleware)
@@ -294,6 +324,11 @@ async def test_owui_checks_live_machine_and_endpoint_policy_before_forwarding(mo
         machine['url'] = 'https://replacement.test'
     resolver = AsyncMock(return_value=None if case == 'revoked' else machine)
     monkeypatch.setattr(tunnel, 'find_machine_connection', resolver)
+    # The request body filled its queue and the tunnel's reader waits to add more.
+    queue = asyncio.Queue(1)
+    queue.put_nowait(({'type': 'data'}, b'body'))
+    reader = asyncio.create_task(queue.put(({'type': 'data'}, b'more')))
+    await asyncio.sleep(0)
     await stream.answer(
         {
             'stream': 'one',
@@ -306,7 +341,9 @@ async def test_owui_checks_live_machine_and_endpoint_policy_before_forwarding(mo
                 ['X-API-Key', 'other'],
             ],
         },
-        None,
+        queue,
     )
     assert stream.send.await_args_list[0].kwargs['status'] == expected
     assert mock_app.await_count == int(expected == 200)
+    # Whether answered or rejected, the reader is free to serve other streams.
+    await asyncio.wait_for(reader, 1)

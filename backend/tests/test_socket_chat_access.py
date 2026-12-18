@@ -65,6 +65,9 @@ async def test_live_delivery_rechecks_revoked_membership(runtime):
 async def test_skip_sid_and_stale_token_never_receive(runtime):
     await runtime.ns['emit_local_chat_event']('events', {}, 'chat:chat-1', skip_sid='owner')
     assert [call.kwargs['to'] for call in runtime.emit.call_args_list] == ['member']
+    # Delivery never waits on a stale socket's disconnect, whose cleanup republishes presence.
+    calls = runtime.ns['get_socket_session_user'].call_args_list
+    assert calls and all(call.kwargs == {'wait_for_disconnect': False} for call in calls)
 
 
 @pytest.mark.asyncio

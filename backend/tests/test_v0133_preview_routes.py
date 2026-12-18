@@ -724,6 +724,39 @@ async def test_revoked_http_stream_closes_and_never_emits_a_second_status(previe
 
 
 @pytest.mark.asyncio
+async def test_revocation_stops_events_that_arrived_in_the_same_chunk(preview_api):
+    opened = (await issue(preview_api)).json()['url']
+    preview_api.response = proxy_resource(b'', 'text/event-stream')
+
+    async def chunks():
+        yield b'data: one\n\ndata: two\n\n'
+        await asyncio.Future()
+
+    preview_api.response.content.iter_any = chunks
+    delivered, release = asyncio.Event(), asyncio.Event()
+    bodies = []
+
+    async def send(message):
+        bodies.append(message.get('body'))
+        if message.get('body') == b'data: one\n\n':
+            # The browser is slow to take the first event while access is revoked.
+            delivered.set()
+            await release.wait()
+
+    task = asyncio.create_task(preview_api.app(asgi_scope(opened, 'http'), asyncio.Queue().get, send))
+    try:
+        await asyncio.wait_for(delivered.wait(), 2)
+        preview_api.login_tokens.remove('alice-login-1')
+        await asyncio.sleep(2.5)  # The access watcher rechecks every two seconds.
+        release.set()
+        await asyncio.wait_for(task, 5)
+        assert b'data: two\n\n' not in bodies
+    finally:
+        task.cancel()
+        await asyncio.gather(task, return_exceptions=True)
+
+
+@pytest.mark.asyncio
 @pytest.mark.parametrize('port,suffix', [(3100, ':3100'), (80, '')])
 async def test_hmr_websocket_is_bound_to_the_port_and_closes_after_revocation(preview_api, port, suffix):
     opened = (await issue(preview_api, {**PORT, 'port': port})).json()['url'].split('/frame/')[0]
