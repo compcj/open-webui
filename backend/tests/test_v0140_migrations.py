@@ -299,3 +299,126 @@ def test_populated_late_baseline_and_repeated_upgrade(database, tmp_path, baseli
             assert stored_rows(conn, 'chat_message') == after
     finally:
         engine.dispose()
+
+
+def test_legacy_list_reconciles_idless_output_and_rejects_ambiguous_identity(database, tmp_path):
+    migrate(database, 'a133d11e0001', tmp_path)
+    engine = sa.create_engine(database)
+    output = [{'type': 'function_call_output', 'call_id': 'old', 'output': 'only copy', 'citation_context': '[4]'}]
+    legacy = [
+        {'role': 'assistant', 'content': 'answer', 'output': output, 'childrenIds': ['1']},
+        {'role': 'user', 'content': 'continue'},
+    ]
+    try:
+        with engine.begin() as conn:
+            chat, message = table(conn, 'chat'), table(conn, 'chat_message')
+            for cid, blob in [
+                ('flat', {'messages': legacy}),
+                ('nested', {'history': {'messages': legacy, 'currentId': '0'}}),
+            ]:
+                conn.execute(
+                    chat.insert().values(id=cid, title=cid, user_id='owner', chat=blob, created_at=1, updated_at=1)
+                )
+                conn.execute(
+                    message.insert().values(
+                        id=cid + '-saved',
+                        chat_id=cid,
+                        user_id='owner',
+                        role='assistant',
+                        content='answer',
+                        created_at=1,
+                        updated_at=1,
+                        done=True,
+                    )
+                )
+            conn.execute(
+                message.insert().values(
+                    id='flat-duplicate',
+                    chat_id='flat',
+                    user_id='owner',
+                    role='assistant',
+                    content='answer',
+                    created_at=2,
+                    updated_at=2,
+                    done=True,
+                )
+            )
+        failure = migrate(database, HEAD, tmp_path, success=False)
+        assert 'ambiguous legacy' in failure.stderr
+        with engine.begin() as conn:
+            assert conn.scalar(sa.select(chat.c.chat).where(chat.c.id == 'flat'))['messages'] == legacy
+            conn.execute(message.delete().where(message.c.id == 'flat-duplicate'))
+            conn.execute(message.update().where(message.c.id == 'flat-saved').values(output=[{'output': 'conflict'}]))
+        failure = migrate(database, HEAD, tmp_path, success=False)
+        assert 'conflicting raw output' in failure.stderr
+        with engine.begin() as conn:
+            conn.execute(message.update().where(message.c.id == 'flat-saved').values(output=None))
+        migrate(database, HEAD, tmp_path)
+        migrate(database, HEAD, tmp_path)
+        with engine.connect() as conn:
+            rows = {r.id: r for r in conn.execute(sa.select(table(conn, 'chat_message')))}
+            assert len(rows) == 4
+            for cid in ('flat', 'nested'):
+                assert rows[cid + '-saved'].output == output
+                assert rows[cid + '-1'].parent_id == 'saved'
+            assert conn.scalar(sa.select(chat.c.current_message_id).where(chat.c.id == 'nested')) == 'saved'
+    finally:
+        engine.dispose()
+
+
+def test_flat_branch_only_raw_output_requires_matching_history_identity(database, tmp_path):
+    migrate(database, 'a133d11e0001', tmp_path)
+    engine = sa.create_engine(database)
+    raw = [{'type': 'function_call_output', 'call_id': 'old', 'output': 'raw\r\n', 'citation_context': '[4]'}]
+    assistant = {'id': 'a', 'role': 'assistant', 'content': 'answer', 'parentId': 'q'}
+    messages = {
+        'a': assistant,
+        'q': {'id': 'q', 'role': 'user', 'content': 'start', 'childrenIds': ['a', 'b']},
+        'b': {**assistant, 'id': 'b', 'content': 'another branch'},
+    }
+    blob = {
+        'history': {'currentId': 'a', 'messages': messages},
+        'messages': [messages['q'], {**assistant, 'output': raw}],
+    }
+    try:
+        with engine.begin() as conn:
+            chat, row = table(conn, 'chat'), table(conn, 'chat_message')
+            for cid in ('branch', 'normalized'):
+                data = (
+                    blob
+                    if cid == 'normalized'
+                    else {
+                        **blob,
+                        'history': {'messages': {**messages, 'a': {**assistant, 'output': [{'output': 'other'}]}}},
+                    }
+                )
+                conn.execute(
+                    chat.insert().values(id=cid, title=cid, user_id='owner', chat=data, created_at=1, updated_at=1)
+                )
+            conn.execute(
+                row.insert().values(
+                    id='normalized-a',
+                    chat_id='normalized',
+                    user_id='owner',
+                    role='assistant',
+                    content='answer',
+                    done=True,
+                    created_at=1,
+                    updated_at=1,
+                )
+            )
+        failure = migrate(database, HEAD, tmp_path, success=False)
+        assert 'conflicting raw output' in failure.stderr
+        with engine.begin() as conn:
+            assert conn.scalar(sa.select(chat.c.chat).where(chat.c.id == 'normalized')) == blob
+            conn.execute(chat.update().where(chat.c.id == 'branch').values(chat=blob))
+        migrate(database, HEAD, tmp_path)
+        migrate(database, HEAD, tmp_path)
+        with engine.connect() as conn:
+            rows = {r.id: r for r in conn.execute(sa.select(table(conn, 'chat_message')))}
+            assert len(rows) == 6
+            for cid in ('branch', 'normalized'):
+                assert rows[cid + '-a'].output == raw
+                assert not rows[cid + '-b'].output
+    finally:
+        engine.dispose()

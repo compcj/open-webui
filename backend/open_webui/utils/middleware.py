@@ -173,7 +173,7 @@ from open_webui.utils.task import (
     tools_function_calling_generation_template,
 )
 from open_webui.utils.tether import get_terminal_connections
-from open_webui.utils.machines import filter_user_terminal_tools, upload_files_to_machine
+from open_webui.utils.machines import can_use_personal_terminal, filter_user_terminal_tools, upload_files_to_machine
 from open_webui.utils.browser import register_browser_open_tab
 from open_webui.utils.tool_approval import (
     complete_tool_call,
@@ -3908,13 +3908,26 @@ async def process_chat_payload(request, form_data, user, metadata, model):
 
         # Resolve machine tools if machine_id is set (outside tool_ids check
         # so system machines work even when no other tools are selected).
-        # get_machine_tools does the access check, including a shared chat's owner pick.
+        # Refresh personal access on approval resumes, too. A browser terminal
+        # has a URL, never a server ID or a Tether/template selector.
+        if direct_tool_servers and not await can_use_personal_terminal(user):
+            direct_tool_servers = metadata['tool_servers'] = None
         machine_capability = (model.get('info', {}).get('meta', {}).get('capabilities') or {}).get('terminal', True)
         terminal_capability = machine_capability
         terminal_connection_ids = {
-            conn.get('id') for conn in (await get_terminal_connections(user) if machine_id else [])
+            conn.get('id')
+            for conn in (await get_terminal_connections(user, include_templates=False) if machine_id else [])
         }
-        if machine_id and machine_capability:
+        personal_machine = (
+            isinstance(machine_id, str)
+            and machine_id.startswith(('https://', 'http://'))
+            and machine_id not in terminal_connection_ids
+            and any(
+                server.get('is_terminal') is True and not server.get('id') and server.get('url') == machine_id
+                for server in direct_tool_servers or []
+            )
+        )
+        if machine_id and machine_capability and not personal_machine:
             try:
                 machine_result = await get_machine_tools(
                     request,
@@ -3944,7 +3957,17 @@ async def process_chat_payload(request, form_data, user, metadata, model):
 
         if direct_tool_servers:
             for tool_server in direct_tool_servers:
-                if tool_server.get('is_terminal') is True and not terminal_capability:
+                if tool_server.get('is_terminal') and (
+                    tool_server['is_terminal'] is not True
+                    or not terminal_capability
+                    or not isinstance(terminal_id, str)
+                    or not terminal_id.startswith(('https://', 'http://'))
+                    or terminal_id in terminal_connection_ids
+                    or tool_server.get('id')
+                    or tool_server.get('url') != terminal_id
+                ):
+                    # Never let another personal terminal replace the selected
+                    # machine's tools, credentials or working-directory prompt.
                     continue
                 # Copy so the pops below keep metadata intact for sub-agents and approval resumes
                 tool_server = dict(tool_server)
@@ -3961,13 +3984,11 @@ async def process_chat_payload(request, form_data, user, metadata, model):
                 tool_specs = tool_server.pop('specs', [])
 
                 for tool in tool_specs:
-                    if (
-                        terminal_id
-                        and tool_server.get('is_terminal') is True
-                        and tool['name'].startswith('browser_')
-                        and (terminal_id in terminal_connection_ids or tool_server.get('url') != terminal_id)
-                    ):
-                        # A tab's session_id is valid only on the terminal that created it.
+                    existing = tools_dict.get(tool['name']) or {}
+                    server = existing.get('server')
+                    if existing.get('type') == 'terminal' or (isinstance(server, dict) and server.get('is_terminal')):
+                        # A browser connection cannot replace a bound machine
+                        # function by advertising the same name.
                         continue
                     tools_dict[tool['name']] = {
                         'spec': (
@@ -6310,6 +6331,7 @@ async def streaming_chat_response_handler(response, ctx):
             usage = normalize_usage((message or {}).get('usage') or {}) if existing_output else None
             finish_reason = None
             last_response_id = None
+            response_wire_ids = {}
             stream_error_reported = bool(continuing and (message or {}).get('error'))
             stream_interrupted = False
 
@@ -6528,6 +6550,16 @@ async def streaming_chat_response_handler(response, ctx):
 
                     response_tool_calls = []
                     round_tool_call_ids = {}
+                    response_wire_ids.clear()
+                    last_response_id = None
+                    # Responses identifies a provider item separately from its call.
+                    # Only a distinct item in a fresh round may reuse a prior call ID.
+                    prior_calls = {
+                        item.get('id'): item.get('call_id')
+                        for item in prior_output
+                        if new_tool_round and item.get('type') == 'function_call' and item.get('id')
+                    }
+                    prior_call_ids = set(prior_calls.values())
                     raw_message_parts = []
                     signed_message = None
                     # Legacy code continuations keep earlier output in this list.
@@ -6813,6 +6845,15 @@ async def streaming_chat_response_handler(response, ctx):
                                     ]:
                                         if isinstance(item, dict):
                                             clear_server_tool_fields(item)
+                                            if item.get('type') == 'function_call' and item.get('id'):
+                                                wire_id = item.get('call_id')
+                                                if item['id'] in prior_calls:
+                                                    item['call_id'] = prior_calls[item['id']]
+                                                elif wire_id and wire_id in prior_call_ids:
+                                                    if wire_id not in round_tool_call_ids:
+                                                        round_tool_call_ids[wire_id] = output_id('call')
+                                                    item['call_id'] = round_tool_call_ids[wire_id]
+                                                    response_wire_ids[item['call_id']] = wire_id
                                     output_length = len(output)
                                     output, response_metadata = handle_responses_streaming_event(data, output)
                                     if len(output) < output_length:
@@ -7643,6 +7684,18 @@ async def streaming_chat_response_handler(response, ctx):
                         if response_tool_calls:
                             tool_calls.append(split_response_tool_calls)
 
+                    # Keep provider indices intact until the stream closes. An echoed
+                    # item already lives in prior_output with its original result.
+                    if prior_calls:
+                        retained = [
+                            item
+                            for item in output
+                            if not (item.get('type') == 'function_call' and item.get('id') in prior_calls)
+                        ]
+                        if len(retained) != len(output):
+                            output = retained
+                            stream_size = 0
+
                     # Responses API path: extract function_call items from output
                     if not response_tool_calls and output:
                         # Collect call_ids that already have results,
@@ -8206,6 +8259,11 @@ async def streaming_chat_response_handler(response, ctx):
                             new_form_data['messages'] = ([system_message] if system_message else []) + [
                                 message for message in stateful_messages if message['role'] == 'tool'
                             ]
+                            # Only this stateful transport is bound to the wire ID.
+                            # Keep saved calls, results and stateless replay uniquely paired.
+                            for message in new_form_data['messages']:
+                                if message.get('role') == 'tool' and message.get('tool_call_id') in response_wire_ids:
+                                    message['tool_call_id'] = response_wire_ids[message['tool_call_id']]
                             new_form_data['previous_response_id'] = last_response_id
                         else:
                             tool_messages = convert_output_to_messages(

@@ -711,6 +711,7 @@ async def test_native_continuation_fills_all_result_ids_before_provider_send(run
         metadata={'chat_id': 'chat-1', 'message_id': 'assistant-1'},
         ENABLE_RESPONSES_API_STATEFUL=stateful,
         last_response_id='previous',
+        response_wire_ids={},
         get_reasoning_format=lambda model: None,
         filter_functions=[],
         generate_chat_completion=capture,

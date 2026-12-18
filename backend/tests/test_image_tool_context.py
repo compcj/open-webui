@@ -138,6 +138,7 @@ def runtime():
     )
     wrapper.body[0].body.extend(followup.body[: dispatch_index + 1])
     ns['messages'] = None
+    ns['response_wire_ids'] = {}
     exec(compile(ast.fix_missing_locations(wrapper), 'native_image_followup', 'exec'), ns)
     return SimpleNamespace(ns=ns, result_loop=result_loop, frontend_loop=frontend_loop)
 

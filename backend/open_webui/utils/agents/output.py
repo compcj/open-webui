@@ -28,6 +28,7 @@ class Output:
         self.items = []
         self.state = {}
         self.native_auto = False
+        self.unattended_review = asyncio.Event()
         self.content = ''
         self.usage = None
         self.emitter = None
@@ -153,6 +154,21 @@ class Output:
             )
         await self.flush(force=True)
 
+    async def run_unattended(self, provider):
+        """MCP requests arrive on separate tasks. Stop the provider even if it ignores a rejected tool."""
+        running = asyncio.create_task(provider)
+        review = asyncio.create_task(self.unattended_review.wait())
+        try:
+            await asyncio.wait((running, review), return_when=asyncio.FIRST_COMPLETED)
+            if self.unattended_review.is_set():
+                raise ValueError('Unattended automation requires interactive Agent tool approval.')
+            await running
+        finally:
+            for task in (running, review):
+                if not task.done():
+                    task.cancel()
+            await asyncio.gather(running, review, return_exceptions=True)
+
     async def approve(self, name, arguments, provider_data, timeout=None, *, require_review=False):
         call_id = f'approval_{uuid4().hex}'
         item = {
@@ -186,6 +202,13 @@ class Output:
             )
         ):
             resolution = {'action': 'approve'}
+        if resolution is None and self.metadata.get('automation_id'):
+            if require_review:
+                # The MCP bridge returns a JSON-RPC rejection. Wake the owning Agent turn as well.
+                self.unattended_review.set()
+                return {'action': 'reject'}
+            reason = 'user input' if name == 'ask_user' else 'tool approval'
+            raise ValueError(f'Unattended automation requires interactive Agent {reason}.')
         self.items.append(item)
         pending = resolution is None
         if resolution is None:

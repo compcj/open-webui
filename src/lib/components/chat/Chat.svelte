@@ -242,6 +242,7 @@
 	import EllipsisHorizontal from '../icons/EllipsisHorizontal.svelte';
 	import InputVariablesModal from './MessageInput/InputVariablesModal.svelte';
 	import {
+		directMachineForRequest,
 		isMachine,
 		isMachineRef,
 		machineEventName,
@@ -6969,14 +6970,8 @@
 								...($toolServers ?? []).filter(
 									(server, idx) => toolServerIds.includes(idx) || toolServerIds.includes(server?.id)
 								),
-								// Direct terminal servers — always included when enabled (not routed through selectedToolIds)
 								...(machineEnabled
-									? ($machines ?? [])
-											.filter(
-												(server) =>
-													!server.id && (!filesystemAttachment || server.url === requestMachineId)
-											)
-											.map((server) => ({ ...server, is_terminal: true }))
+									? directMachineForRequest($machines ?? [], requestMachineId)
 									: [])
 							]
 						: [],

@@ -1249,13 +1249,12 @@ async def delete_user_by_id(
 
     if user.id != user_id:
         chat_ids = await Chats.get_chat_ids_by_user_id(user_id, db=db)
-        result = await Auths.delete_auth_by_id(user_id, db=db)
+        for chat_id in chat_ids:
+            if not (await stop_item_runs(request.app.state.redis, chat_id)).get('status'):
+                raise HTTPException(409, 'Task cancellation has not finished. Please try deleting again.')
+        result = await Auths.delete_auth_by_id(user_id, db=db, expected_chat_ids=set(chat_ids))
 
         if result:
-            # Delete first so stopped sub-agents have no chat to report back to.
-            for chat_id in chat_ids:
-                await stop_item_runs(request.app.state.redis, chat_id)
-
             await publish_event(
                 request,
                 EVENTS.USER_DELETED,

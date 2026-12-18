@@ -22,28 +22,127 @@ def _conflict(chat_id, message_id, field):
     raise RuntimeError(f'Chat {chat_id} message {message_id}: conflicting {field} before {REVISION}')
 
 
+def _legacy_messages(revision, chat_id, blob, history, by_id):
+    """Map synthetic list positions to durable row IDs before comparing either copy."""
+    nested, flat = history.get('messages'), blob.get('messages')
+    if nested is not None and not isinstance(nested, list):
+        _conflict(chat_id, '<invalid>', 'history shape')
+    if nested and flat and nested != flat:
+        _conflict(chat_id, '<invalid>', 'ambiguous legacy lists')
+    entries = nested or flat or []
+    if not isinstance(entries, list):
+        _conflict(chat_id, '<invalid>', 'legacy list shape')
+    messages = revision._history_messages({'messages': entries})
+    if len(messages) != len(entries):
+        _conflict(chat_id, '<invalid>', 'legacy list entry or duplicate id')
+
+    explicit = {key for key, msg in messages.items() if msg.get('id')}
+    aliases = {}
+    claimed = set()
+    for key, msg in messages.items():
+        if key in explicit:
+            continue
+        candidates = [
+            mid
+            for mid, row in by_id.items()
+            if mid not in explicit and row.role == msg.get('role') and row.content == msg.get('content')
+        ]
+        # A position is not an identity. Never guess between identical sibling
+        # messages or overwrite an unrelated row whose ID resembles a position.
+        if len(candidates) > 1 or (key in by_id and candidates != [key]):
+            _conflict(chat_id, key, 'ambiguous legacy identity')
+        if candidates:
+            mid = candidates[0]
+            if mid in claimed:
+                _conflict(chat_id, key, 'ambiguous legacy identity')
+            claimed.add(mid)
+            aliases[key] = mid
+
+    def resolve(value):
+        return aliases.get(value, value) if isinstance(value, str) else value
+
+    remapped = {}
+    for key, msg in messages.items():
+        mid = resolve(key)
+        if mid in remapped:
+            _conflict(chat_id, key, 'ambiguous legacy identity')
+        msg = {**msg, 'id': mid}
+        for field in ('parentId', 'parent_id'):
+            if field in msg:
+                msg[field] = resolve(msg[field])
+        if isinstance(msg.get('childrenIds'), list):
+            msg['childrenIds'] = [resolve(child) for child in msg['childrenIds']]
+        remapped[mid] = msg
+    return remapped, aliases
+
+
+def _restore_branch_outputs(chat_id, entries, messages, by_id):
+    """A projected branch may be partial and still hold the last copy of a result."""
+    if not isinstance(entries, list):
+        _conflict(chat_id, '<invalid>', 'branch list shape')
+    for entry in entries:
+        if not isinstance(entry, dict) or not entry.get('output'):
+            continue
+        mid = str(entry.get('id') or '')
+        if not mid:
+            candidates = {
+                key
+                for key, msg in messages.items()
+                if msg.get('role') == entry.get('role') and msg.get('content') == entry.get('content')
+            }
+            candidates.update(
+                key
+                for key, row in by_id.items()
+                if row.role == entry.get('role') and row.content == entry.get('content')
+            )
+            if len(candidates) != 1:
+                _conflict(chat_id, '<invalid>', 'ambiguous branch identity')
+            mid = candidates.pop()
+        if mid not in messages and mid not in by_id:
+            _conflict(chat_id, mid, 'missing branch identity')
+        message = messages.get(mid, {})
+        row = by_id.get(mid)
+        role = message.get('role') or (row.role if row else None)
+        if entry.get('role') and entry['role'] != role:
+            _conflict(chat_id, mid, 'role')
+        user = message.get('user') if isinstance(message.get('user'), dict) else {}
+        author = (row.user_id if row else None) or message.get('user_id') or user.get('id')
+        user = entry.get('user') if isinstance(entry.get('user'), dict) else {}
+        if author and any(value and value != author for value in (entry.get('user_id'), user.get('id'))):
+            _conflict(chat_id, mid, 'author')
+        if message.get('output') and message['output'] != entry['output']:
+            _conflict(chat_id, mid, 'raw output')
+        # Never project authorization, private metadata or branch links from this list.
+        messages[mid] = {**message, 'output': entry['output']}
+
+
 def _reconcile(conn, revision, chat_id, blob, current, *, apply):
     table = revision.chat_message_table
     fields = [column for column in table.c if column.name != 'data']
     rows = conn.execute(sa.select(*fields).where(table.c.chat_id == chat_id)).all()
-    messages = revision._history_messages(blob)
-    history = blob.get('history') if isinstance(blob.get('history'), dict) else {}
+    if blob.get('history') and not isinstance(blob['history'], dict):
+        _conflict(chat_id, '<invalid>', 'history shape')
+    history = blob.get('history') or {}
     legacy_list = not isinstance(history.get('messages'), dict)
-    if legacy_list:
-        # Lists only represented the open branch. Their absence of another row is
-        # not evidence of deletion. Preserve all rows as the upstream list path does.
-        listed = blob.get('messages')
-        if isinstance(listed, list) and len(listed) != len(messages):
-            _conflict(chat_id, '<invalid>', 'legacy list entry or duplicate id')
-        revision._drop_saved_list_entries(chat_id, messages, {row.id: row for row in rows})
-    if isinstance(history.get('messages'), dict) and len(messages) != len(history['messages']):
-        _conflict(chat_id, '<invalid>', 'message shape')
     by_id = {}
     for row in rows:
         mid = row.id.removeprefix(f'{chat_id}-')
         if not mid or row.id != f'{chat_id}-{mid}':
             _conflict(chat_id, mid, 'row identity')
         by_id[mid] = row
+
+    if legacy_list:
+        messages, aliases = _legacy_messages(revision, chat_id, blob, history, by_id)
+        if isinstance(current, str):
+            current = aliases.get(current, current)
+        if isinstance(history.get('currentId'), str):
+            history = {**history, 'currentId': aliases.get(history['currentId'], history['currentId'])}
+    else:
+        messages = revision._history_messages(blob)
+        if len(messages) != len(history['messages']):
+            _conflict(chat_id, '<invalid>', 'message shape')
+        if blob.get('messages'):
+            _restore_branch_outputs(chat_id, blob['messages'], messages, by_id)
 
     # Legacy deletions can leave orphaned analytics rows. Keep any row with
     # execution state, recorded output, unresolved work or a saved V2 reference,
@@ -124,7 +223,7 @@ def _reconcile(conn, revision, chat_id, blob, current, *, apply):
         if 'timestamp' in message:
             saved.pop('timestamp', None)
         messages[mid] = {**message, **saved}
-    return {**blob, 'history': {**history, 'messages': messages}}
+    return {**blob, 'history': {**history, 'messages': messages}}, current
 
 
 @contextmanager
@@ -134,7 +233,8 @@ def protect_chat_history(script):
     upgrade, move = revision.upgrade, revision._move_chat_history
 
     def guarded_move(conn, chat_id, owner, blob, current):
-        return move(conn, chat_id, owner, _reconcile(conn, revision, chat_id, blob, current, apply=True), current)
+        reconciled, selected = _reconcile(conn, revision, chat_id, blob, current, apply=True)
+        return move(conn, chat_id, owner, reconciled, selected)
 
     @wraps(upgrade)
     def guarded_upgrade():

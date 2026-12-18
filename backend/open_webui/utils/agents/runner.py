@@ -447,7 +447,7 @@ async def run(request, form_data, user, metadata, model):
         extra = {'auth_method': 'cursor_login'} if agent['provider'] == 'cursor' else {}
         if metadata.get('steering_task') and agent['provider'] in RESUMABLE_AT:
             steering = asyncio.create_task(steer_queued_messages(output, transport))
-        await run_provider(
+        provider = run_provider(
             transport,
             output,
             prompt,
@@ -461,6 +461,10 @@ async def run(request, form_data, user, metadata, model):
             },
             **extra,
         )
+        if turn and metadata.get('automation_id'):
+            await output.run_unattended(provider)
+        else:
+            await provider
         succeeded = True
     except Exception:
         if not transport.output_capacity_reached:

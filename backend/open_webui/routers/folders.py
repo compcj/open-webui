@@ -37,7 +37,7 @@ from open_webui.models.users import Users
 from open_webui.retrieval.vector.async_client import ASYNC_VECTOR_DB_CLIENT
 from open_webui.routers.notes import check_notes_access, truncate_note_data
 from open_webui.socket.main import close_note
-from open_webui.runs import has_active_runs, stop_item_runs
+from open_webui.runs import has_active_runs
 from open_webui.utils.access_control import (
     has_permission,
     validate_access_grants,
@@ -1145,6 +1145,19 @@ async def delete_folder_by_id(
                 detail=ERROR_MESSAGES.ACCESS_PROHIBITED,
             )
 
+    notes_by_folder = {}
+    if delete_contents:
+        for fid in folder_ids:
+            notes_by_folder[fid] = await Notes.get_notes_by_folder_id_and_user_id(fid, folder_owner_id, db=db)
+        await Chats.delete_container_chats(
+            request.app.state.redis,
+            user.id,
+            db,
+            owner_id=folder_owner_id,
+            folder_ids=folder_ids,
+            note_ids=[note.id for notes in notes_by_folder.values() for note in notes],
+        )
+
     # Tasks live only in folders, so they go with the folder whatever happens to its chats and notes.
     await Tasks.delete_tasks_by_folder_ids(folder_ids, db=db)
 
@@ -1163,17 +1176,8 @@ async def delete_folder_by_id(
 
                 for folder_id in folder_ids:
                     if delete_contents:
-                        chat_ids = await Chats.get_chat_ids_by_user_id_and_folder_id(folder_owner_id, folder_id, db=db)
-                        for chat_id in list(chat_ids):
-                            chat_ids += await Chats.get_internal_chat_ids_by_parent_id(chat_id, folder_owner_id)
-                        # Delete first so stopped sub-agents have no chat to report back to.
-                        await Chats.delete_chats_by_user_id_and_folder_id(folder_owner_id, folder_id, db=db)
-                        for chat_id in chat_ids:
-                            await stop_item_runs(request.app.state.redis, chat_id)
-                        for note in await Notes.get_notes_by_folder_id_and_user_id(folder_id, folder_owner_id, db=db):
+                        for note in notes_by_folder.get(folder_id, []):
                             await Notes.delete_note_by_id(note.id, db=db)
-                            for chat_id in await Chats.get_internal_chat_ids_by_note_id(note.id, db=db):
-                                await Chats.delete_chat_by_id(chat_id, db=db)
                             await close_note(note)
 
                     await Chats.move_chats_by_folder_id(folder_id, None, db=db)

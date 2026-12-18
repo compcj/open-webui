@@ -2,7 +2,7 @@
 
 ## Current integration baseline
 
-The [0.14.0+f1 decision record](docs/upstream/v0.14.0-decisions.md) covers D01–D14 and supersedes older conflicting guidance. Verify official `f8e9e6cef585b4bb83029d717ac4bef47ddb2a28` and both parents before the next merge. Recompute the complete tree and commit comparison, include side branches and working changes, and read the [validation limits](docs/upstream/v0.14.0-validation.md) before drawing conclusions.
+The [0.14.0+f1 decision record](docs/upstream/v0.14.0-decisions.md) covers D01–D14 and supersedes older conflicting guidance. Verify official `f8e9e6cef585b4bb83029d717ac4bef47ddb2a28` and both parents before the next merge. Recompute the complete tree and commit comparison, include side branches and working changes, and read the [merge validation](docs/upstream/v0.14.0-validation.md) and [follow-up review](docs/upstream/v0.14.0-review.md) before drawing conclusions.
 
 - D01–D03. Store saved messages only in `chat_message`. Keep temporary state out of SQL. Use Runs for replies, System Model for background generation, Tasks for projects and Machines for execution. Server chat metadata selects branch or historical reply citation numbering.
 - D04–D06. Preserve full results. Limit only off/legacy provider copies. V2 selects by final tokens. Advertise one `generate_image` tool, enforce the generation/edit pair per operation, and retain four explicitly selected model protocols.

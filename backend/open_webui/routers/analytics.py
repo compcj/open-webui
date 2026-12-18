@@ -5,7 +5,7 @@ from typing import Literal, Optional
 
 from fastapi import APIRouter, Depends, HTTPException, Query
 from open_webui.internal.db import get_async_session
-from open_webui.models.chat_messages import ChatMessageModel, ChatMessages
+from open_webui.models.chat_messages import ChatMessageModel, ChatMessages, message_meta_for_user
 from open_webui.models.chats import Chats
 from open_webui.models.feedbacks import Feedbacks
 from open_webui.models.groups import Groups
@@ -137,9 +137,9 @@ async def get_messages(
 ):
     """Query messages with filters."""
     if chat_id:
-        return await ChatMessages.get_messages_by_chat_id(chat_id=chat_id, db=db)
+        messages = await ChatMessages.get_messages_by_chat_id(chat_id=chat_id, db=db)
     elif model_id:
-        return await ChatMessages.get_messages_by_model_id(
+        messages = await ChatMessages.get_messages_by_model_id(
             model_id=model_id,
             start_date=start_date,
             end_date=end_date,
@@ -148,10 +148,14 @@ async def get_messages(
             db=db,
         )
     elif user_id:
-        return await ChatMessages.get_messages_by_user_id(user_id=user_id, skip=skip, limit=limit, db=db)
+        messages = await ChatMessages.get_messages_by_user_id(user_id=user_id, skip=skip, limit=limit, db=db)
     else:
         # Return empty if no filter specified
         return []
+    return [
+        message.model_copy(update={'meta': message_meta_for_user(message.meta, message.user_id, user.id)})
+        for message in messages
+    ]
 
 
 class SummaryResponse(BaseModel):

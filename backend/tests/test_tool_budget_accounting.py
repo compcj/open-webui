@@ -180,6 +180,7 @@ async def test_accounting_atomic_write_reload_preserves_originals_and_rejects_st
         __tablename__ = 'chat'
         id = Column(Text, primary_key=True)
         chat = Column(JSON)
+        meta = Column(JSON)
         current_message_id = Column(Text)
         title = Column(Text)
         updated_at = Column(Integer)
@@ -353,7 +354,9 @@ async def test_accounting_atomic_write_reload_preserves_originals_and_rejects_st
         table._without_history = lambda chat: {
             key: value for key, value in chat.items() if key not in ('history', 'messages')
         }
+        load_functions(namespace, 'models/chats.py', {'_with_automation_link'})
         namespace.update(
+            AUTOMATION_LINK_FIELDS={'automation_id', 'automation_chat_id'},
             asynccontextmanager=asynccontextmanager,
             get_async_db=context,
             time=time,

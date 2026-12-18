@@ -679,3 +679,66 @@ async def test_v2_continuations_register_new_results_for_the_selected_model(runt
     runtime.ns['execute_tool_call'].assert_awaited_once()
     assert execute_code.await_count == int(with_code)
     assert runtime.ns['get_output_text'](runtime.saved['output']).endswith('Final answer')
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize('stateful', [False, True])
+@pytest.mark.parametrize('duplicate', [False, True], ids=['new_item', 'repeated_item'])
+async def test_response_round_separates_execution_from_reused_wire_id(runtime, stateful, duplicate):
+    original = [
+        {
+            'type': 'function_call',
+            'id': 'fc_previous',
+            'name': 'test_tool',
+            'arguments': '{}',
+            'status': 'completed',
+            'call_id': 'shared',
+        },
+        {
+            'type': 'function_call_output',
+            'id': 'fco_previous',
+            'call_id': 'shared',
+            'status': 'completed',
+            'output': [{'type': 'input_text', 'text': 'earlier result'}],
+            'citation_context': 'frozen',
+        },
+    ]
+    new_call = {**original[0], 'id': 'fc_previous' if duplicate else 'fc_next'}
+    stream = [
+        {'type': 'response.output_item.added', 'output_index': 0, 'item': {**new_call, 'status': 'in_progress'}},
+        {'type': 'response.output_item.done', 'output_index': 0, 'item': dict(new_call)},
+        {
+            'type': 'response.completed',
+            'response': {'id': 'resp_next', 'status': 'completed', 'output': [dict(new_call)]},
+        },
+    ]
+    runtime.ns['ENABLE_RESPONSES_API_STATEFUL'] = stateful
+    await runtime.run(
+        stream,
+        previous={'output': copy.deepcopy(original)},
+        follow_up=[
+            {
+                'type': 'response.completed',
+                'response': {'id': 'answer', 'status': 'completed', 'output': response_output()},
+            }
+        ],
+    )
+    if duplicate:
+        runtime.ns['execute_tool_call'].assert_not_awaited()
+        assert [
+            i for i in runtime.saved['output'] if i.get('type') in {'function_call', 'function_call_output'}
+        ] == original
+        return
+    runtime.ns['execute_tool_call'].assert_awaited_once()
+    output = runtime.saved['output']
+    assert output[:2] == original
+    calls = [i['call_id'] for i in output if i.get('type') == 'function_call']
+    results = [i['call_id'] for i in output if i.get('type') == 'function_call_output']
+    assert calls == results and len(set(calls)) == 2
+    sent = runtime.ns['generate_chat_completion'].await_args.args[1]
+    tool_ids = [m['tool_call_id'] for m in sent['messages'] if m['role'] == 'tool']
+    if stateful:
+        assert sent['previous_response_id'] == 'resp_next'
+        assert tool_ids == ['shared']
+    else:
+        assert tool_ids[-1] == calls[-1]

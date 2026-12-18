@@ -136,3 +136,52 @@ async def test_continue_keeps_original_reply_content_and_requires_explicit_ident
     assert (await repo.read(doc['id'], 'owner', doc['epoch']))['data']['snapshot']['messages_map']['a'][
         'content'
     ] == 'partial original'
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize('event_type', ['chat:runs:cancel', 'chat:tasks:cancel'])
+async def test_cancel_reconciliation_keeps_final_output_and_frozen_results(monkeypatch, event_type):
+    repo, doc, request, identity, metadata = await prepared(monkeypatch)
+    seats = await runtime.register_temporary_generation(
+        request, SimpleNamespace(id='owner'), identity, metadata, [dict(message_id='a', model_id='model')]
+    )
+    scope = seats['a']['scope']
+    metadata.update(message_id='a', task_id=scope.task_id)
+    runtime.bind_temporary_reply(request, metadata, seats['a'])
+    await runtime.persist_temporary_event(metadata, {'type': 'chat:completion', 'data': {'content': 'stale'}})
+    await repo.request_stop(doc['id'], 'owner', doc['epoch'])
+    output = [
+        {
+            'type': 'function_call_output',
+            'call_id': 'old',
+            'output': 'raw',
+            'status': 'completed',
+            'citation_context': '[5]',
+        },
+        {'type': 'message', 'content': [{'type': 'output_text', 'text': 'buffered tail'}], 'status': 'in_progress'},
+        {'type': 'function_call', 'call_id': 'partial', 'status': 'pending', 'arguments': '{'},
+    ]
+    await runtime.persist_temporary_event(metadata, {'type': event_type, 'data': {'output': output}})
+    await repo.acknowledge_task_done(doc['id'], 'owner', doc['epoch'], task_id=scope.task_id)
+    saved = await repo.read(doc['id'], 'owner', doc['epoch'])
+    reply = saved['data']['snapshot']['messages_map']['a']
+    assert reply['content'] == 'buffered tail'
+    assert reply['done'] and reply['interrupted']
+    assert reply['output'][0] == output[0]
+    assert [item['status'] for item in reply['output'][1:]] == ['incomplete', 'incomplete']
+    assert output[1]['status'] == 'in_progress'
+
+
+@pytest.mark.asyncio
+async def test_completed_retry_keeps_transient_failure_but_retires_missing_identity(monkeypatch):
+    from open_webui.utils.context_store_errors import ContextUnavailable, ContextGone
+
+    pending = {}
+    monkeypatch.setattr(runtime, '_pending_completions', pending)
+    metadata = {'temporary_context': {'id': 'scope', 'epoch': 'epoch'}, 'task_id': 'run', 'user_id': 'owner'}
+    repo = SimpleNamespace(acknowledge_task_done=AsyncMock(side_effect=[ContextUnavailable(), ContextGone()]))
+    monkeypatch.setattr(runtime, 'temporary_repository', lambda: repo)
+    assert not await runtime.acknowledge_temporary_task(metadata)
+    assert len(pending) == 1
+    assert not await runtime.acknowledge_temporary_task(metadata)
+    assert not pending

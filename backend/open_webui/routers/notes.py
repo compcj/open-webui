@@ -833,10 +833,9 @@ async def delete_note_by_id(
     ):
         raise HTTPException(status_code=status.HTTP_403_FORBIDDEN, detail=ERROR_MESSAGES.ACCESS_PROHIBITED)
 
+    await Chats.delete_container_chats(request.app.state.redis, user.id, db, note_ids=[id])
     try:
         await Notes.delete_note_by_id(id, db=db)
-        for chat_id in await Chats.get_internal_chat_ids_by_note_id(id, db=db):
-            await Chats.delete_chat_by_id(chat_id, db=db)
         await close_note(note)
 
         await publish_event(

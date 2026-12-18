@@ -18,7 +18,7 @@ AGENTS.md instructions, and the current user request govern implementation.
 The target for fork `0.14.0+f1` is official
 `f8e9e6cef585b4bb83029d717ac4bef47ddb2a28`. See the [14 integration decisions](v0.14.0-decisions.md),
 [fork audit](v0.14.0-fork-audit.md), [file inventory](v0.14.0-fork-files.md) and
-[validation record](v0.14.0-validation.md). The v0.13.4 and v0.13.3 decision records and their
+[validation record](v0.14.0-validation.md). Read the [post-merge fixes and regression results](v0.14.0-review.md) for changes after `ac3eac8c`. The v0.13.4 and v0.13.3 decision records and their
 provider, temporary-context and cache follow-ups continue to apply wherever the new record preserves them.
 These records are dated snapshots; recompute tree/history comparisons for later work. Earlier
 release records and validation numbers remain historical evidence.

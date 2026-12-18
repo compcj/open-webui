@@ -172,20 +172,38 @@ async def cleanup_task(redis, task_id: str, id=None):
     """
     Remove a completed or canceled task from the global `tasks` dictionary.
     """
-    if redis:
+
+    async def acknowledge():
+        # Pruning a lease must never publish this executing worker's ACK.
         await redis_cleanup_task(redis, task_id, id)
-        # Only the owner calls cleanup_task. Expiry pruning calls
-        # redis_cleanup_task directly and must never acknowledge cancellation.
         await redis.set(f'{REDIS_TASK_STOP_KEY}:{task_id}', 'done', ex=REDIS_TASK_STOP_TTL)
 
-    tasks.pop(task_id, None)  # Remove the task if it exists
-    response_streams.pop(task_id, None)
+    try:
+        if redis:
+            await acknowledge()
+        return
+    except (RedisClusterException, RedisError):
+        log.warning('Redis task cleanup failed; retrying worker acknowledgement')
+    finally:
+        # Normal shutdown can drain the registry after the ACK. On failure
+        # release the completed task and response before waiting on Redis.
+        tasks.pop(task_id, None)  # Remove the task if it exists
+        response_streams.pop(task_id, None)
 
-    # If an ID is provided, remove the task from the item_tasks dictionary
-    if id and task_id in item_tasks.get(id, []):
-        item_tasks[id].remove(task_id)
-        if not item_tasks[id]:  # If no tasks left for this ID, remove the entry
-            item_tasks.pop(id, None)
+        # If an ID is provided, remove the task from the item_tasks dictionary
+        if id and task_id in item_tasks.get(id, []):
+            item_tasks[id].remove(task_id)
+            if not item_tasks[id]:  # If no tasks left for this ID, remove the entry
+                item_tasks.pop(id, None)
+
+    delay = REDIS_TASK_STOP_POLL_INTERVAL
+    while True:
+        await asyncio.sleep(delay)
+        try:
+            await acknowledge()
+            return
+        except (RedisClusterException, RedisError):
+            delay = min(delay * 2, REDIS_PUBSUB_MAX_RECONNECT_INTERVAL)
 
 
 async def create_task(
@@ -210,7 +228,7 @@ async def create_task(
                 await on_complete()
         raise
 
-    async def completed(task):
+    async def completed():
         try:
             if on_complete is not None:
                 await on_complete()
@@ -222,7 +240,7 @@ async def create_task(
                     await on_worker_exit()
 
     task = asyncio.create_task(coroutine)
-    task.add_done_callback(lambda done: asyncio.create_task(completed(done)))
+    task.add_done_callback(lambda _: asyncio.create_task(completed()))
     tasks[task_id] = task
     if id:
         item_tasks.setdefault(id, []).append(task_id)

@@ -873,20 +873,21 @@ class UsersTable:
             await session.commit()
             return UserModel.model_validate(user)
 
-    async def delete_user_by_id(self, id: str, db: AsyncSession | None = None) -> bool:
+    async def delete_user_by_id(
+        self, id: str, db: AsyncSession | None = None, *, expected_chat_ids: set[str] | None = None
+    ) -> bool:
         from open_webui.models.chats import Chats
         from open_webui.models.groups import Groups
         from open_webui.models.teams import Teams
 
-        # Remove User from Groups and Teams
-        await Groups.remove_user_from_all_groups(id)
-        await Teams.remove_user_from_all_teams(id)
-
         # Delete User Chats
         async with get_async_db_context(db) as session:
-            deleted_chats = await Chats.delete_chats_by_user_id(id, db=session)
+            deleted_chats = await Chats.delete_chats_by_user_id(id, db=session, expected_ids=expected_chat_ids)
             if not deleted_chats:
                 return False  # chats deletion failed
+            # A pending execution can block deletion. Keep memberships until that check succeeds.
+            await Groups.remove_user_from_all_groups(id)
+            await Teams.remove_user_from_all_teams(id)
             from open_webui.models.comments import cleanup_comments_for_deleted_user
 
             await cleanup_comments_for_deleted_user(session, id)

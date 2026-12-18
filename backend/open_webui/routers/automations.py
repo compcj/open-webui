@@ -456,7 +456,9 @@ async def update_automation_by_id(
     # An unchanged expiry, even a passed one, doesn't block other edits.
     if form_data.expires_at != automation.expires_at:
         check_automation_expiry(form_data.expires_at, next_run_at)
-    updated = await Automations.update_by_id(id, form_data, next_run_at, db=db)
+    updated = await Automations.update_by_id(id, form_data, next_run_at, db=db, expected=automation)
+    if updated is None:
+        raise HTTPException(status_code=409, detail='Automation changed. Reload before editing again.')
     response = await enrich_automation(updated, db, viewer=user)
     await publish_event(
         request,
@@ -522,13 +524,17 @@ async def run_automation_by_id(
 ):
     await check_automations_permission(request, user)
     automation = await get_accessible_automation(id, user, 'write', db)
+    if user.id != automation.user_id and automation.expires_at is not None and time.time_ns() > automation.expires_at:
+        raise HTTPException(status_code=status.HTTP_409_CONFLICT, detail='Automation has expired')
     variables = form_data.variables if form_data else None
     # Variables are written into the owner's prompt, so only the owner fills them in.
     if variables and automation.user_id != user.id:
         raise HTTPException(status_code=status.HTTP_403_FORBIDDEN, detail=ERROR_MESSAGES.ACCESS_PROHIBITED)
     check_variables(automation, variables)
-    automation = await Automations.update_last_run_at(automation.id, db=db)
-    asyncio.create_task(execute_automation(request.app, automation, variables))
+    updated = await Automations.update_last_run_at(automation.id, db=db)
+    if not updated:
+        raise HTTPException(404, detail=ERROR_MESSAGES.NOT_FOUND)
+    asyncio.create_task(execute_automation(request.app, automation, variables, requested_by=user.id))
     await publish_event(
         request,
         EVENTS.AUTOMATION_RUN_STARTED,
@@ -536,7 +542,7 @@ async def run_automation_by_id(
         subject_id=automation.id,
         data={'name': automation.name},
     )
-    return await enrich_automation(automation, db, viewer=user)
+    return await enrich_automation(updated, db, viewer=user)
 
 
 # Webhook Trigger
@@ -604,14 +610,16 @@ async def trigger_automation_webhook(request: Request, id: str, token: str):
         raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail=ERROR_MESSAGES.NOT_FOUND)
     if not automation.is_active:
         raise HTTPException(status_code=status.HTTP_409_CONFLICT, detail='Automation is paused')
-    if automation.expires_at and time.time_ns() > automation.expires_at:
+    if automation.expires_at is not None and time.time_ns() > automation.expires_at:
         raise HTTPException(status_code=status.HTTP_409_CONFLICT, detail='Automation has expired')
     if await hook_limiter.is_limited(getattr(request.app.state, 'redis', None), f'automation-hook:{id}'):
         raise HTTPException(status_code=status.HTTP_429_TOO_MANY_REQUESTS)
 
     variables = await read_hook_variables(request)
     check_variables(automation, variables)
-    automation = await Automations.update_last_run_at(automation.id)
+    # Preserve the trigger and action authenticated before reading the request body.
+    if not await Automations.update_last_run_at(automation.id):
+        raise HTTPException(404, detail=ERROR_MESSAGES.NOT_FOUND)
     asyncio.create_task(execute_automation(request.app, automation, variables, trigger='webhook'))
     await publish_event(
         request,

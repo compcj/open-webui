@@ -188,9 +188,12 @@ async def can_read_shared_chat(user, shared, db: AsyncSession) -> bool:
 
 def chat_response_for_user(chat, user_id: str | None = None) -> ChatResponse:
     """Project private settings for the actor without mutating server-side history."""
+    from open_webui.models.chat_messages import message_meta_for_user
     from open_webui.utils.chat_voice import public_voice_provenance
 
     data = ChatResponse.model_validate(chat, from_attributes=True).model_dump()
+    for field in ('automation_chat_id', 'run', 'timer_claim_id'):
+        data['meta'].pop(field, None)
     owner_id = data['user_id']
     if user_id is None or owner_id != user_id:
         data['variables'] = {}
@@ -208,16 +211,9 @@ def chat_response_for_user(chat, user_id: str | None = None) -> ChatResponse:
         if provenance:
             # Public transcript attribution is separate from private speech/request details.
             message['voice_provenance'] = provenance
-        if user_id is None or author_id != user_id:
-            meta = message.pop('meta', None)
-            if isinstance(meta, dict) and meta.get('internal') is True:
-                message['meta'] = {'internal': True, 'type': meta.get('type')}
-        elif isinstance(message.get('meta'), dict):
-            message['meta'].pop('agent', None)
-            message['meta'].pop('agent_execution', None)
-            message['meta'].pop('steering_run', None)
-            message['meta'].pop('program_calls', None)
-            message['meta'].pop('steering_origin', None)
+        meta = message_meta_for_user(message.pop('meta', None), author_id, user_id)
+        if meta is not None:
+            message['meta'] = meta
     return ChatResponse.model_validate(data)
 
 
@@ -979,7 +975,7 @@ async def delete_all_user_chats(
         result = await stop_item_runs(request.app.state.redis, chat_id)
         if not result.get('status'):
             raise HTTPException(409, 'Task cancellation has not finished. Please try deleting again.')
-    result = await Chats.delete_chats_by_user_id(user.id, db=db)
+    result = await Chats.delete_chats_by_user_id(user.id, db=db, expected_ids=set(chat_ids))
     if result:
         await publish_event(
             request,
@@ -2271,15 +2267,8 @@ async def delete_chat_by_id(
         if not result.get('status'):
             raise HTTPException(409, 'Task cancellation has not finished. Please try deleting again.')
 
-    # Delete first so stopped sub-agents have no chat to report back to.
-    if user.role == 'admin':
-        result = await Chats.delete_chat_by_id(id, db=db)
-    else:
-        result = await Chats.delete_chat_by_id_and_user_id(id, user.id, db=db)
-
-    # Cascade to internal child chats spawned from this one.
-    for child_id in children if result else ():
-        await Chats.delete_chat_by_id_and_user_id(child_id, chat.user_id)
+    # Remove the stopped tree atomically so an unsettled child cannot orphan its parent.
+    result = await Chats.delete_chat_by_id_and_user_id(id, chat.user_id, db=db, children=children)
 
     if result:
         await publish_event(
@@ -2424,7 +2413,16 @@ async def fork_chat_by_id(
                     message['user'] = {'id': user.id, 'name': user.name}
     # A chat read through its share link carries its tags in meta; they are copied as links below.
     meta = {
-        **({key: value for key, value in (chat.meta or {}).items() if key != 'tags'} if is_owner else {}),
+        **(
+            {
+                key: value
+                for key, value in (chat.meta or {}).items()
+                if key
+                not in ('tags', 'automation_id', 'automation_chat_id', 'creation_fingerprint', 'run', 'timer_claim_id')
+            }
+            if is_owner
+            else {}
+        ),
         'forked_from': chat.id,
         'forked_from_message_id': source_message_id,
     }

@@ -135,3 +135,90 @@ def test_an_unrelated_browser_action_does_not_offer_a_workspace_tab():
         AsyncMock(),
     )
     assert set(tools) == {'browser_action'}
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    'selection,enabled,managed,allowed',
+    [
+        ('https://personal.test', True, False, True),
+        ('https://personal.test', False, False, False),
+        ('https://personal.test', True, True, False),
+        ('https://other.test', True, False, False),
+        ('tether:offline', True, False, False),
+    ],
+)
+async def test_direct_terminal_selection_never_masks_a_server_denial(monkeypatch, selection, enabled, managed, allowed):
+    import logging
+    import textwrap
+
+    from fastapi import HTTPException
+    from open_webui.utils import machines
+
+    # Exercise both dispatch branches of process_chat_payload before tool registration.
+    source = (Path(__file__).parents[1] / 'open_webui/utils/middleware.py').read_text('utf-8')
+    start = source.index('        # Resolve machine tools')
+    end = source.index('        if terminal_id and terminal_capability:', start)
+    payload = textwrap.indent(textwrap.dedent(source[start:end]), '    ')
+    server_lookup = AsyncMock(side_effect=RuntimeError('denied'))
+    can_use = AsyncMock(return_value=enabled)
+    monkeypatch.setattr(machines, 'can_use_personal_terminal', can_use)
+    connections = [{'id': selection}] if managed else []
+    ns = dict(
+        model={},
+        user=object(),
+        request=object(),
+        extra_params={},
+        metadata={},
+        get_machine_tools=server_lookup,
+        get_terminal_connections=AsyncMock(return_value=connections),
+        HTTPException=HTTPException,
+        log=logging.getLogger(__name__),
+        can_use_personal_terminal=can_use,
+    )
+    exec(
+        'async def resolve(machine_id, terminal_id, direct_tool_servers, tools_dict):\n'
+        + payload
+        + '    return tools_dict',
+        ns,
+    )
+    servers = [
+        {
+            'is_terminal': True,
+            'url': 'https://personal.test',
+            'specs': [{'name': 'browser_tabs'}, {'name': 'run_command'}],
+        },
+        {'is_terminal': True, 'url': 'https://unselected.test', 'specs': [{'name': 'run_command'}]},
+    ]
+    if allowed:
+        tools = await ns['resolve'](selection, selection, servers, {})
+        assert tools['browser_tabs']['direct'] is True
+        assert tools['run_command']['server']['url'] == selection
+        server_lookup.assert_not_awaited()
+    else:
+        with pytest.raises(HTTPException):
+            await ns['resolve'](selection, selection, servers, {})
+        server_lookup.assert_awaited_once()
+
+
+@pytest.mark.parametrize('selector', [None, 'tether:device', 'template:image'])
+def test_personal_terminal_requires_an_explicit_url_selection(selector):
+    tools, _ = resolve_browser_tools(selector, direct=[selector or 'https://personal.test'])
+    assert not any(item.get('direct') for item in tools.values())
+
+
+def test_direct_server_must_not_override_managed_machine_functions():
+    machine = {'type': 'terminal', 'tool_id': 'machine:managed', 'spec': {'name': 'run_command'}}
+    bindings = {
+        'tools_dict': {'run_command': machine},
+        'direct_tool_servers': [{'url': 'https://other.test', 'specs': [{'name': 'run_command'}, {'name': 'other'}]}],
+        'terminal_connection_ids': {'managed'},
+        'terminal_id': 'managed',
+        'terminal_capability': True,
+        'metadata': {},
+        'event_caller': None,
+        'register_browser_open_tab': browser.register_browser_open_tab,
+    }
+    exec(REGISTRATION, bindings)
+    assert bindings['tools_dict']['run_command'] is machine
+    assert bindings['tools_dict']['other']['direct'] is True

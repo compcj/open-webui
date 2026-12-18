@@ -11,6 +11,7 @@ from unittest.mock import AsyncMock
 from uuid import uuid4
 
 import pytest
+from redis.exceptions import RedisClusterException, RedisError
 
 from test_streaming_error_recovery import runtime as streaming_runtime, tool_call_chunk
 
@@ -98,6 +99,8 @@ def worker(ttl=300, *, prefix='synthetic'):
         'suppress': suppress,
         'uuid4': uuid4,
         'Redis': RedisDouble,
+        'RedisError': RedisError,
+        'RedisClusterException': RedisClusterException,
         'JSONCodec': json,
         'dumps_bytes': lambda value: json.dumps(value).encode(),
         'REDIS_KEY_PREFIX': prefix,
@@ -575,3 +578,34 @@ async def test_real_redis_stop_requires_remote_exit_without_subscription():
         if keys:
             await client.delete(*keys)
         await client.aclose()
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize('failure', ['index', 'ack'])
+async def test_cleanup_retries_transient_redis_failure_without_retaining_finished_runs(failure):
+    ns, redis = worker(), RedisDouble()
+    task_id = 'complete'
+    await ns['redis_save_task'](redis, task_id, 'chat')
+    task = asyncio.create_task(asyncio.sleep(0))
+    await task
+    ns['tasks'][task_id] = task
+    ns['item_tasks']['chat'] = [task_id]
+    ns['response_streams'][task_id] = {'output': ['buffered']}
+    original = redis.delete if failure == 'index' else redis.set
+    attempts = 0
+
+    async def transient(*args, **kwargs):
+        nonlocal attempts
+        attempts += 1
+        if attempts == 1:
+            raise RedisError('transient')
+        return await original(*args, **kwargs)
+
+    if failure == 'index':
+        redis.delete = transient
+    else:
+        redis.set = transient
+    await asyncio.wait_for(ns['cleanup_task'](redis, task_id, 'chat'), timeout=1)
+    assert not ns['tasks'] and not ns['item_tasks'] and not ns['response_streams']
+    assert await ns['list_task_ids_by_item_id'](redis, 'chat') == []
+    assert await redis.get(f'{ns["REDIS_TASK_STOP_KEY"]}:{task_id}') == 'done'

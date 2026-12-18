@@ -72,6 +72,12 @@ async def test_delete_cleans_only_target_chats_checkpoints(tmp_path, monkeypatch
         id = Column(Text, primary_key=True)
         chat_id = Column(Text)
 
+    class AccessGrant(base):
+        __tablename__ = 'access_grant'
+        id = Column(Text, primary_key=True)
+        resource_type = Column(Text)
+        resource_id = Column(Text)
+
     class SharedChat(base):
         __tablename__ = 'shared_chat'
         id = Column(Text, primary_key=True)
@@ -126,6 +132,7 @@ async def test_delete_cleans_only_target_chats_checkpoints(tmp_path, monkeypatch
         ChatToolResultContext=ChatToolResultContext,
         ChatToolResultSelection=ChatToolResultSelection,
         AutomationRun=AutomationRun,
+        AccessGrant=AccessGrant,
         select=select,
         update=update,
         delete=delete,

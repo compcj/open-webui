@@ -82,7 +82,7 @@
 			machineContext = {
 				machineId: target.selector,
 				currentDirectory:
-					$selectedFolder?.data?.terminal_id === target.selector && typeof folderPath === 'string'
+					machineIdOf($selectedFolder?.data) === target.selector && typeof folderPath === 'string'
 						? folderPath
 						: ''
 			};

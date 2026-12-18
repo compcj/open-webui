@@ -41,9 +41,13 @@
 
 ## 与上游的差异 / Differences from upstream
 
-**0.14.0+f1** 基于[官方 v0.14.0 固定提交](https://github.com/open-webui/open-webui/commit/f8e9e6cef585b4bb83029d717ac4bef47ddb2a28)，包含 v0.13.5。可查看[14 项决策](docs/upstream/v0.14.0-decisions.md)、[文件清单](docs/upstream/v0.14.0-fork-files.md)和[验收记录](docs/upstream/v0.14.0-validation.md)。更新面板区分分支与官方版本。发布后可用 `ghcr.io/compcj/open-webui:0.14.0-f1` 固定修订，或用 `0.14.0` 跟随系列。
+**0.14.0+f1** 基于[官方 v0.14.0 固定提交](https://github.com/open-webui/open-webui/commit/f8e9e6cef585b4bb83029d717ac4bef47ddb2a28)，包含 v0.13.5。可查看[14 项决策](docs/upstream/v0.14.0-decisions.md)、[合并时的文件清单](docs/upstream/v0.14.0-fork-files.md)、[验收记录](docs/upstream/v0.14.0-validation.md)和[合并后审查与修复](docs/upstream/v0.14.0-review.md)。更新面板区分分支与官方版本。发布后可用 `ghcr.io/compcj/open-webui:0.14.0-f1` 固定修订，或用 `0.14.0` 跟随系列。
 
 **Fork 0.14.0+f1** includes upstream 0.13.5 and 0.14.0. The update screen tracks fork and official releases independently. After publication, Git tags use `v0.14.0+f1` and container tags use `0.14.0-f1` or the series tag `0.14.0`. The installation examples below for the official distribution install upstream.
+
+**自动化的执行边界**。过期后只有所有者可以手动运行。排队时若撤销授权、更换动作或停用 Webhook，原请求会失败。持续聊天忙碌时，自动化会记录失败，待回复结束后可再运行。切勿盲目重试已经产生外部效果的代码动作。
+
+**Automation runs.** Only the owner can manually run an expired automation. Pending triggers fail if the grant, action or relevant webhook changes. A busy ongoing chat records a failed run. Check for earlier code side effects before retrying. See the [post-merge review](docs/upstream/v0.14.0-review.md).
 
 ### v0.14.0 升级要点 / Upgrade behavior
 

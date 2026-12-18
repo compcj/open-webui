@@ -444,21 +444,31 @@ _run_semaphore: asyncio.Semaphore | None = None
 
 
 async def execute_automation(
-    app, automation: AutomationModel, variables: Optional[dict] = None, trigger: str = 'manual'
+    app,
+    automation: AutomationModel,
+    variables: Optional[dict] = None,
+    trigger: str = 'manual',
+    *,
+    requested_by: str | None = None,
 ) -> None:
     """`trigger` is what started the run: schedule, webhook or manual. A webhook's variables are its body."""
     global _run_semaphore
     max_concurrent = await Config.get('automations.max_concurrent')
     if not max_concurrent:
-        return await _execute_automation(app, automation, variables, trigger)
+        return await _execute_automation(app, automation, variables, trigger, requested_by=requested_by)
     if _run_semaphore is None:
         _run_semaphore = asyncio.Semaphore(int(max_concurrent))
     async with _run_semaphore:
-        await _execute_automation(app, automation, variables, trigger)
+        await _execute_automation(app, automation, variables, trigger, requested_by=requested_by)
 
 
 async def _execute_automation(
-    app, automation: AutomationModel, variables: Optional[dict] = None, trigger: str = 'manual'
+    app,
+    automation: AutomationModel,
+    variables: Optional[dict] = None,
+    trigger: str = 'manual',
+    *,
+    requested_by: str | None = None,
 ) -> None:
     """Execute an automation through the full chat completion pipeline.
 
@@ -467,9 +477,61 @@ async def _execute_automation(
     (filters, model params, knowledge/RAG, tools, DB saves, webhooks).
     """
     chat = None
+    dispatched = False
     code_output = None
     request = _build_request(app)
     try:
+        # A queued run may have crossed the deadline or the owner may have shortened it.
+        current = await Automations.get_by_id(automation.id)
+        if not current or current.user_id != automation.user_id:
+            return
+        now = time.time_ns()
+        # Only the owner can explicitly run an expired action. The scheduler,
+        # webhooks and delegated manual runs are bound by both deadlines.
+        owner_override = trigger == 'manual' and requested_by == current.user_id
+        if not owner_override and any(
+            end is not None and now > end for end in (automation.expires_at, current.expires_at)
+        ):
+            await _record_run(request, automation.id, 'error', error='Automation has expired')
+            return
+        if trigger == 'manual' and requested_by and not owner_override:
+            from open_webui.utils.access_control.automations import has_automation_access
+            from open_webui.utils.access_control import has_permission
+
+            actor = await Users.get_user_by_id(requested_by)
+            if (
+                not actor
+                or actor.role not in ('admin', 'user')
+                or (
+                    actor.role != 'admin'
+                    and not await has_permission(actor.id, 'features.automations', await Config.get('user.permissions'))
+                )
+                or not await has_automation_access(actor, current, 'write')
+            ):
+                await _record_run(request, automation.id, 'error', error='Automation trigger permission revoked')
+                return
+        if current.data.get('action') != automation.data.get('action'):
+            await _record_run(request, automation.id, 'error', error='Automation action changed while waiting')
+            return
+        enabled = await Config.get('automations.enable')
+        if trigger in ('webhook', 'schedule'):
+            claimed = [t for t in automation.data['triggers'] if t['type'] == trigger]
+            live = [t for t in current.data['triggers'] if t['type'] == trigger]
+            enabled = enabled and current.is_active and claimed == live
+            if trigger == 'webhook':
+                enabled = (
+                    enabled
+                    and bool(claimed)
+                    and bool(claimed[0].get('token'))
+                    and await Config.get('automations.webhooks.enable')
+                )
+        if not enabled:
+            await _record_run(request, automation.id, 'error', error='Automation trigger revoked while waiting')
+            return
+        # Use the latest state and folder. Machine validation may normalize the
+        # model ID, so preserve the owner's exact stored action for write-back.
+        automation = current
+        expected_action = copy.deepcopy(current.data['action'])
         user = await Users.get_user_by_id(automation.user_id)
         if not user:
             await _record_run(request, automation.id, 'error', error='User not found')
@@ -545,7 +607,9 @@ async def _execute_automation(
                 returned.model_dump(exclude_unset=True) if returned else None, default=str
             )
             code_output = code_output[:limit] if limit else code_output
-            await Automations.update_state_by_id(automation.id, state, next_run_at, is_active=not result.done)
+            await Automations.update_state_by_id(
+                automation.id, state, next_run_at, is_active=not result.done, expected_action=expected_action
+            )
             if not result.prompt:
                 await _record_run(request, automation.id, 'success', actor=user, output=code_output)
                 await sio.emit('automation:result', finished, room=f'user:{automation.user_id}')
@@ -580,15 +644,6 @@ async def _execute_automation(
         # An ongoing chat gets this run at its end; the first run, or a run after the chat was deleted, starts it.
         ongoing = target.get('new_chat', True) is False
         if ongoing and target.get('chat_id'):
-            from open_webui.utils.subagents import queue_user_message
-
-            current = await Chats.get_chat_by_id_and_user_id(target['chat_id'], automation.user_id)
-            current_id = ((current.chat or {}).get('history') or {}).get('currentId') if current else None
-            # While a reply runs there, the prompt waits in the chat's queue like a message sent meanwhile.
-            if current_id and await queue_user_message(
-                request, current.id, user, {'id': user_msg_id, 'content': prompt}, current_id
-            ):
-                return
             parent_id = await _append_run_to_chat(
                 app, target['chat_id'], automation, prompt, model_id, machine_id, user_msg_id, assistant_msg_id
             )
@@ -668,6 +723,7 @@ async def _execute_automation(
                 machine['server_id'],
                 machine.get('cwd'),
             )
+        dispatched = True
         await app.state.CHAT_COMPLETION_HANDLER(request, form_data, user=user)
 
         reply = await Chats.get_message_by_id_and_message_id(chat.id, assistant_msg_id)
@@ -727,6 +783,24 @@ async def _execute_automation(
     except (Exception, asyncio.CancelledError) as e:
         log.exception(f'Automation {automation.id} failed')
         error = 'Automation reply was cancelled' if isinstance(e, asyncio.CancelledError) else str(e)[:4000]
+        # main.chat_completion binds request metadata before admitting a worker.
+        # A rejected model or permission check before that boundary owns no run.
+        admission_rejected = isinstance(e, HTTPException) and not hasattr(request.state, 'metadata')
+        if chat is not None and (not dispatched or admission_rejected):
+            # Initialization or admission failed before a completion could start.
+            # An orphaned placeholder would block every later ongoing run.
+            try:
+                async with Chats.edit_message_output(chat.id, assistant_msg_id) as placeholder:
+                    if (
+                        placeholder
+                        and placeholder.get('role') == 'assistant'
+                        and placeholder.get('done') is False
+                        and not placeholder.get('content')
+                        and not placeholder.get('output')
+                    ):
+                        placeholder.update(done=True, error={'content': 'Automation could not start the reply.'})
+            except Exception:
+                log.exception('Could not close the automation reply placeholder')
         await _record_run(
             request, automation.id, 'error', chat_id=chat.id if chat else None, error=error, output=code_output
         )
@@ -735,6 +809,11 @@ async def _execute_automation(
 
 
 # Code actions
+
+
+def _mcp_tool_available(client, specs, name: str) -> bool:
+    # The raw definitions also include tools visible only to the MCP app.
+    return name in client.tool_definitions and any(spec.get('name') == name for spec in specs)
 
 
 async def get_automation_tools(
@@ -764,16 +843,12 @@ async def get_automation_tools(
         if tool.get('type') == 'mcp':
             # The chat's key flattens server and tool; the client still has both.
             client = tool['client']
-            name = next(
-                (
-                    n
-                    for n in client.tool_definitions
-                    if re.sub(r'[^a-zA-Z0-9_-]', '_', f'{client.server_name}_{n}') == key
-                ),
-                None,
-            )
-            if name is None:
+            matches = [
+                n for n in client.tool_definitions if re.sub(r'[^a-zA-Z0-9_-]', '_', f'{client.server_name}_{n}') == key
+            ]
+            if len(matches) != 1:
                 continue
+            name = matches[0]
             pair, source = (client.server_name, name), {'type': 'mcp', 'server_id': client.server_name}
         elif tool.get('type') == 'terminal':
             pair, source = ('machine', key), {'type': 'machine'}
@@ -794,7 +869,10 @@ async def get_automation_tools(
         if not (isinstance(path, ast.Constant) and isinstance(path.value, str)):
             raise ValueError('call_tool needs a literal path, as call_tool("gmail.search_emails", {...}).')
         path = path.value
-        if path not in available and request is not None:
+        if path in tools:
+            continue
+        saved_source = available.get(path, {}).get('source', {})
+        if request is not None and (path not in available or saved_source.get('type') == 'mcp'):
             from open_webui.utils.oauth import get_system_oauth_token
             from open_webui.utils.tools import connect_mcp_server, get_tools
 
@@ -806,6 +884,18 @@ async def get_automation_tools(
                 '__event_call__': None,
                 '__oauth_token__': await get_system_oauth_token(request, user),
             }
+            # Never rebind a previously granted connector to another server or a workspace tool.
+            if saved_source:
+                connected = await connect_mcp_server(request, saved_source['server_id'], user, extra_params)
+                if connected:
+                    client, specs = connected
+                    try:
+                        if _mcp_tool_available(client, specs, saved_source['name']):
+                            tools[path] = available[path]
+                            continue
+                    finally:
+                        await client.disconnect()
+                raise ValueError(f'No tool "{path}" you can use.')
             # A namespace may itself contain dots, so try each split, shortest namespace first.
             parts = path.split('.')
             for i in range(1, len(parts)):
@@ -818,10 +908,12 @@ async def get_automation_tools(
                 elif name in await get_tools(request, [namespace], user, extra_params):
                     source = {'type': 'tool', 'tool_id': namespace}
                 elif connected := await connect_mcp_server(request, namespace, user, extra_params):
-                    client, _ = connected
-                    if name in client.tool_definitions:
-                        source = {'type': 'mcp', 'server_id': namespace}
-                    await client.disconnect()
+                    client, specs = connected
+                    try:
+                        if _mcp_tool_available(client, specs, name):
+                            source = {'type': 'mcp', 'server_id': namespace}
+                    finally:
+                        await client.disconnect()
                 if source:
                     available[path] = {'namespace': namespace, 'name': name, 'source': {**source, 'name': name}}
                     break
@@ -875,8 +967,10 @@ async def execute_automation_code(
             connected = await connect_mcp_server(request, source['server_id'], user, extra_params)
             if not connected:
                 raise ValueError(f'MCP server {source["server_id"]} is not available.')
-            client, _ = connected
+            client, specs = connected
             try:
+                if not _mcp_tool_available(client, specs, source['name']):
+                    raise ValueError(f'Tool "{path}" is not available.')
                 raw = await client.call_tool_raw(source['name'], arguments)
             finally:
                 await client.disconnect()
@@ -996,7 +1090,7 @@ async def _insert_run_chat(
                 'meta': {'automation_id': automation.id},
             },
         ),
-        internal_meta={'automation_id': automation.id},
+        automation_id=automation.id,
     )
 
 
@@ -1015,6 +1109,8 @@ async def _append_run_to_chat(
     Returns the message the prompt follows, or False when the chat is gone or no longer the owner's.
     """
     from open_webui.models.chat_messages import ChatMessages
+    from open_webui.runs import has_active_runs
+    from open_webui.utils.session_records import has_pending_tool_approval
     from open_webui.utils.subagents import _parent_locks
 
     async with _parent_locks.setdefault(chat_id, asyncio.Lock()):
@@ -1030,6 +1126,14 @@ async def _append_run_to_chat(
             messages = await ChatMessages.get_messages_map_by_chat_id(chat_id, db=session) or {}
             current_id = chat.current_message_id
             parent_id = Chats._last_descendant_id(messages, current_id) if current_id in messages else None
+            # Interactive steering runs with its author's approval policy.
+            # An unattended trigger must never become an owner's queued input.
+            parent = messages.get(parent_id) or {}
+            if await has_active_runs(app.state.redis, chat_id) or (
+                parent.get('role') == 'assistant'
+                and (parent.get('done') is False or has_pending_tool_approval(parent.get('output')))
+            ):
+                raise ValueError('Automation chat is busy. Retry after the current reply finishes.')
             now = int(time.time())
             user_message = {
                 'id': user_msg_id,

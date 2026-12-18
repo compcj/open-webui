@@ -12,6 +12,7 @@ from open_webui.utils.context_scope import ContextScope
 from open_webui.utils.context_store_errors import (
     ContextConflict,
     ContextGone,
+    ContextNotFound,
     ContextUnavailable,
     ContextStoreError,
     ContextCapacity,
@@ -154,7 +155,16 @@ def reduce_temporary_event(message, event):
             message.setdefault('meta', {})['tool_budget_accounting'] = copy.deepcopy(data['tool_budget_accounting'])
     elif kind == 'chat:message:error':
         message.update(copy.deepcopy(data))
-    elif kind == 'chat:tasks:cancel':
+    elif kind in ('chat:runs:cancel', 'chat:tasks:cancel'):
+        # The stream owner may flush a final delta only in the cancellation event.
+        # A later bare cancellation must not erase that snapshot.
+        if isinstance(data.get('output'), list) and data['output']:
+            from open_webui.utils.misc import get_output_text
+
+            message['output'] = copy.deepcopy(data['output'])
+            message['content'] = get_output_text(message['output'])
+        if isinstance(data.get('content'), str):
+            message['content'] = data['content']
         message['done'] = True
         message['interrupted'] = True
         for item in message.get('output', []):
@@ -361,6 +371,11 @@ async def acknowledge_temporary_task(metadata):
             store = await store_from_metadata(metadata, settlement=True)
             await store.results.recover_publications()
             doc = await repository.read(*key[:3], allow_closed=True)
+    except (ContextGone, ContextNotFound):
+        # No retry can bind this actor/epoch again. Never treat absence as a
+        # completion signal or touch a replacement scope.
+        _pending_completions.pop(key, None)
+        return False
     except ContextStoreError:
         _pending_completions[key] = {
             name: copy.deepcopy(metadata.get(name))

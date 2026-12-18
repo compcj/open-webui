@@ -36,6 +36,18 @@ export const machineIdOf = (data: Dict): string | undefined =>
 export const metaMachineIdOf = (meta: Dict): string | undefined =>
 	(meta ? ('machineId' in meta ? meta.machineId : meta.terminalId) : undefined) || undefined;
 
+// A personal machine is selected by URL. Never send another connection's
+// credentials or command definitions along with a managed machine request.
+export const directMachineForRequest = <T extends { id?: string; url?: string }>(
+	machines: T[],
+	selected: string | null | undefined
+) => {
+	if (!selected || !(selected.startsWith('https://') || selected.startsWith('http://'))) return [];
+	if (machines.some((server) => server.id === selected)) return [];
+	const server = machines.find((server) => !server.id && server.url === selected);
+	return server ? [{ ...server, is_terminal: true }] : [];
+};
+
 export const isMachine = (value: unknown): boolean => value === 'machine' || value === 'terminal';
 
 export const isMachineRef = (id: unknown): id is string =>

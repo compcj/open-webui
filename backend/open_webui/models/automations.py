@@ -10,7 +10,22 @@ from open_webui.models.users import UserResponse
 from open_webui.internal.db import Base, get_async_db_context
 from open_webui.utils.misc import json_text_variants
 from pydantic import BaseModel, ConfigDict, Field
-from sqlalchemy import JSON, BigInteger, Boolean, Column, Index, String, Text, cast, delete, func, or_, select, update
+from sqlalchemy import (
+    JSON,
+    BigInteger,
+    Boolean,
+    Column,
+    Index,
+    String,
+    Text,
+    cast,
+    delete,
+    func,
+    or_,
+    select,
+    text,
+    update,
+)
 from sqlalchemy.ext.asyncio import AsyncSession
 
 log = logging.getLogger(__name__)
@@ -359,10 +374,33 @@ class AutomationTable:
         form: AutomationForm,
         next_run_at: int,
         db: Optional[AsyncSession] = None,
+        *,
+        expected: Optional[AutomationModel] = None,
     ) -> Optional[AutomationModel]:
         async with get_async_db_context(db) as db:
-            row = await db.get(Automation, id)
-            if not row:
+            if expected is not None:
+                # The permissions and preserved fields were checked against this
+                # version before asynchronous schedule and tool validation. Take
+                # the SQLite write lock too, even on an existing read session.
+                claim = await db.execute(
+                    update(Automation)
+                    .where(Automation.id == id, Automation.updated_at == expected.updated_at)
+                    .values(updated_at=Automation.updated_at)
+                    .execution_options(synchronize_session=False)
+                )
+                if not claim.rowcount:
+                    return None
+            row = await db.get(Automation, id, populate_existing=True, with_for_update=True)
+            if not row or (
+                expected is not None
+                and (
+                    row.user_id != expected.user_id
+                    or row.data != expected.data
+                    or row.folder_id != expected.folder_id
+                    or row.expires_at != expected.expires_at
+                    or row.meta != expected.meta
+                )
+            ):
                 return None
             row.name = form.name
             row.folder_id = form.folder_id
@@ -402,11 +440,23 @@ class AutomationTable:
             await db.commit()
 
     async def update_state_by_id(
-        self, id: str, state: Any, next_run_at: Optional[int] = None, is_active: bool = True
+        self,
+        id: str,
+        state: Any,
+        next_run_at: Optional[int] = None,
+        is_active: bool = True,
+        *,
+        expected_action: Optional[dict] = None,
     ) -> None:
         """Save a code run's state, and when it asked for them, its next run or that it stops. Not an edit."""
         async with get_async_db_context() as db:
+            if expected_action is not None and db.bind.dialect.name == 'sqlite':
+                # SQLite ignores SELECT FOR UPDATE. Reserve the write before
+                # checking that the action and its tool grants still match.
+                await db.execute(text('BEGIN IMMEDIATE'))
             row = await db.get(Automation, id, with_for_update=True)
+            if expected_action is not None and (not row or (row.data or {}).get('action') != expected_action):
+                raise ValueError('Automation action changed during execution')
             if not row:
                 return
             row.state = state

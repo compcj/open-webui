@@ -11,6 +11,7 @@ from pathlib import Path
 from typing import Any, Optional
 from zoneinfo import ZoneInfo, ZoneInfoNotFoundError
 
+from fastapi import HTTPException
 from open_webui.internal.db import Base, get_async_db_context
 from open_webui.utils.response import normalize_usage
 from open_webui.utils.session_records import has_pending_tool_approval, recorded_timestamp
@@ -72,6 +73,16 @@ def strip_agent_output_journal(meta: dict | None, *, keep_retention_state: bool 
         return meta
     excluded = agent_output_private_fields(keep_retention_state)
     return {**meta, 'agent_execution': {key: value for key, value in execution.items() if key not in excluded}}
+
+
+def message_meta_for_user(meta: dict | None, author_id: str, user_id: str | None) -> dict | None:
+    """Keep author-only details out of both chat and analytics responses."""
+    if not isinstance(meta, dict):
+        return None
+    if user_id is None or author_id != user_id:
+        return {'internal': True, 'type': meta.get('type')} if meta.get('internal') is True else None
+    private = {'agent', 'agent_execution', 'steering_run', 'program_calls', 'steering_origin'}
+    return {key: value for key, value in meta.items() if key not in private}
 
 
 # Helpers
@@ -922,10 +933,88 @@ class ChatMessageTable:
             chat_ids = result.all()
             return [chat_id for chat_id, _ in chat_ids]
 
+    @staticmethod
+    async def lock_for_deletion(db, chat_ids, *, message_ids=None, expected_ids=None):
+        """Serialize with effect admission and check private ledgers before any destructive write."""
+        from open_webui.models.chats import Chat
+
+        if db.bind.dialect.name == 'sqlite':
+            await db.execute(
+                update(Chat)
+                .where(Chat.id.in_(chat_ids))
+                .values(updated_at=Chat.updated_at)
+                .execution_options(synchronize_session=False)
+            )
+        # Freeze the set under lock. A later statement must not pick up another chat
+        # newly added to the folder or account after the ledger check.
+        locked = list(
+            await db.scalars(select(Chat.id).where(Chat.id.in_(chat_ids)).order_by(Chat.id).with_for_update())
+        )
+        if expected_ids is not None and set(locked) != expected_ids:
+            await db.rollback()
+            raise HTTPException(409, 'The chat tree changed. Please try deleting again.')
+        if not locked:
+            return locked
+
+        target = ChatMessage.chat_id.in_(locked)
+        if message_ids is not None:
+            target &= ChatMessage.id.in_({f'{locked[0]}-{mid}' for mid in message_ids})
+        meta = ChatMessage.meta
+        # Both supported databases expose json_each. Inspect only the state, never
+        # transfer raw program output or the Agent journal into the deletion path.
+        children = func.json_each(meta['program_calls']).table_valued('value')
+        pending = (
+            select(1)
+            .select_from(children)
+            .where(type_coerce(children.c.value, JSON)['state'].as_string().is_distinct_from('completed'))
+            .correlate(ChatMessage)
+            .exists()
+        )
+        if await db.scalar(
+            select(ChatMessage.id)
+            .where(
+                target,
+                or_(
+                    meta['agent_execution']['state'].as_string().in_(UNCONFIRMED_AGENT_STATES),
+                    meta['program_calls'].as_string().is_not(None) & pending,
+                ),
+            )
+            .limit(1)
+        ):
+            await db.rollback()
+            raise HTTPException(409, 'An agent execution or program call has not confirmed completion.')
+
+        # An entry also protects the queued user message and the parent it is bound to.
+        # A stopped worker may leave confirmed=False with no remaining task or queue.
+        runs = await db.stream(
+            select(ChatMessage.chat_id, ChatMessage.id, meta['steering_run'], meta['steering_origin']).where(
+                ChatMessage.chat_id.in_(locked),
+                or_(meta['steering_run'].as_string().is_not(None), meta['steering_origin'].as_string().is_not(None)),
+            )
+        )
+        try:
+            async for cid, row_id, run, origin in runs:
+                related = {row_id.removeprefix(f'{cid}-'), origin}
+                if run:
+                    if not (run.get('tasks') or run.get('entries') or run.get('sending')):
+                        continue
+                    related.update((run.get('parent'), run.get('sending')))
+                    related.update(run.get('entries') or {})
+                if message_ids is None or not related.isdisjoint(message_ids):
+                    break
+            else:
+                return locked
+        finally:
+            await runs.close()
+        await db.rollback()
+        raise HTTPException(409, 'A reply or queued message has not finished.')
+
     async def delete_messages_by_chat_id(self, chat_id: str, db: Optional[AsyncSession] = None) -> bool:
-        async with get_async_db_context(db) as db:
-            await db.execute(delete(ChatMessage).filter_by(chat_id=chat_id))
-            await db.commit()
+        async with nullcontext(db) if db is not None else get_async_db_context() as session:
+            await self.lock_for_deletion(session, [chat_id])
+            await session.execute(delete(ChatMessage).filter_by(chat_id=chat_id))
+            if db is None:
+                await session.commit()
             return True
 
     async def delete_message_ids_by_chat_id(
@@ -938,6 +1027,7 @@ class ChatMessageTable:
         if not message_ids:
             return True
         async with nullcontext(db) if db is not None else get_async_db_context() as session:
+            await self.lock_for_deletion(session, [chat_id], message_ids=message_ids)
             await session.execute(
                 delete(ChatMessage)
                 .where(ChatMessage.chat_id == chat_id)

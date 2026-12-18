@@ -433,10 +433,12 @@ class AuthsTable:
         self,
         id: str,
         db: AsyncSession | None = None,
+        *,
+        expected_chat_ids: set[str] | None = None,
     ) -> bool:
         """Remove a user and their auth credential in one transaction."""
         async with get_async_db_context(db) as session:
-            if not await Users.delete_user_by_id(id, db=session):
+            if not await Users.delete_user_by_id(id, db=session, expected_chat_ids=expected_chat_ids):
                 return False
             await session.execute(delete(Auth).where(Auth.id == id))
             await session.commit()

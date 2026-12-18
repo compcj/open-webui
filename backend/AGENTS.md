@@ -12,6 +12,13 @@ A new saved chat uses `meta.citation_scope=branch`. Restore IDs from ancestors o
 
 Machines, MCP and automations require live grants at dispatch. External MCP, automation webhooks, code actions and machine-local installation start disabled. Program approval covers code and tool catalog. Check each child and block replay of uncertain work. Respect the machine user's endpoint allowlist on the CLI tunnel. Enforce owner-only automation action edits, owner execution and failure on unattended interactive approval.
 
+Follow the [0.14 review regressions](../docs/upstream/v0.14.0-review.md) when changing these paths.
+
+- Reconcile output from both a legacy branch list and the message tree. Stop on ambiguous identities or conflicting originals. Keep worker ACKs and run metadata private. Bind automation access to the actual run and its owner.
+- Delete only the confirmed chat set, including folder, note and account cleanup. Lock before checking outstanding Agent, steering and program records. Remove live sharing grants in the same transaction.
+- Keep Responses item identity separate from its provider call ID. An echoed item must never execute again. A new item in another round can reuse a call ID. Restore that wire ID for the paired stateful result only.
+- Recheck the trigger, owner, action and tool access after waiting. Only an explicit owner request can run an expired automation. A busy chat must not convert an unattended trigger into interactive steering. Block stale scheduling edits and stale code write-back.
+
 Applies to `backend/` and its descendants, together with the [root guide](../AGENTS.md).
 
 ## Work with the existing structure

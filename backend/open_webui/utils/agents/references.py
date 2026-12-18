@@ -2,7 +2,7 @@
 
 from urllib.parse import quote
 
-from sqlalchemy import Text, cast, select, text
+from sqlalchemy import Text, cast, or_, select, text
 
 from open_webui.internal.db import get_async_db
 from open_webui.models.automations import Automation
@@ -11,8 +11,16 @@ from open_webui.models.groups import Group
 from open_webui.models.users import User
 
 from open_webui.utils.machines import automation_machine_of
-from sqlalchemy import or_
 from .discovery import resolve_catalog_model
+
+
+def _set_automation_model(row, new_id):
+    """Replace only the authoritative model reference, retaining the original storage shape."""
+    data = row.data
+    if 'action' in data:
+        row.data = {**data, 'action': {**data['action'], 'model_id': new_id}}
+    else:
+        row.data = {**data, 'model_id': new_id}
 
 
 def migrate_ids(ids, catalog, terminal_id):
@@ -66,6 +74,8 @@ async def migrate_model_references(user, terminal_id, catalog, *, cwd=None):
                 .where(
                     Automation.user_id == user.id,
                     or_(
+                        Automation.data['action']['machine']['server_id'].as_string() == terminal_id,
+                        Automation.data['action']['terminal']['server_id'].as_string() == terminal_id,
                         Automation.data['machine']['server_id'].as_string() == terminal_id,
                         Automation.data['terminal']['server_id'].as_string() == terminal_id,
                     ),
@@ -75,13 +85,11 @@ async def migrate_model_references(user, terminal_id, catalog, *, cwd=None):
             )
         ).all()
         for automation in automations:
-            data = automation.data
-            if (
-                automation_machine_of(data).get('server_id') != terminal_id
-                or automation_machine_of(data).get('cwd') != cwd
-            ):
+            action = automation.data.get('action', automation.data)
+            machine = automation_machine_of(action)
+            if machine.get('server_id') != terminal_id or machine.get('cwd') != cwd:
                 continue
-            ref = data.get('model_id')
+            ref = action.get('model_id')
             if not isinstance(ref, str) or not ref.startswith(prefix):
                 continue
             ids, missing = migrate_ids([ref], catalog, terminal_id)
@@ -91,7 +99,7 @@ async def migrate_model_references(user, terminal_id, catalog, *, cwd=None):
             else:
                 meta.pop('agent_model_needs_rebind', None)
                 if ids[0] != ref:
-                    automation.data = {**data, 'model_id': ids[0]}
+                    _set_automation_model(automation, ids[0])
             if meta != (automation.meta or {}):
                 automation.meta = meta
 
@@ -127,16 +135,19 @@ async def migrate_automation_reference(user_id, automation_id, terminal_id, cwd,
         if db.bind.dialect.name == 'sqlite':
             await db.execute(text('BEGIN IMMEDIATE'))
         row = await db.get(Automation, automation_id, with_for_update=True)
-        if not row or row.user_id != user_id or row.data.get('model_id') != old_id:
+        if not row or row.user_id != user_id:
             return
-        terminal = automation_machine_of(row.data)
+        action = row.data.get('action', row.data)
+        if not isinstance(action, dict) or action.get('model_id') != old_id:
+            return
+        terminal = automation_machine_of(action)
         if terminal.get('server_id') != terminal_id or terminal.get('cwd') and terminal['cwd'] != cwd:
             return
         meta = dict(row.meta or {})
         if new_id is None:
             meta['agent_model_needs_rebind'] = True
         else:
-            row.data = {**row.data, 'model_id': new_id}
+            _set_automation_model(row, new_id)
             meta.pop('agent_model_needs_rebind', None)
         if meta != (row.meta or {}):
             row.meta = meta

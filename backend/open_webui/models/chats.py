@@ -11,6 +11,7 @@ import os
 import re
 import time
 import uuid
+from types import SimpleNamespace
 from typing import Any, Literal
 
 from fastapi import HTTPException
@@ -21,7 +22,7 @@ from open_webui.models.notifications import emit_changes
 from open_webui.env import ENABLE_ADMIN_CHAT_ACCESS
 from open_webui.models.comments import delete_resource_comments
 from open_webui.internal.db import Base, JSONField, get_async_db, get_async_db_context, strip_nul_from_json
-from open_webui.models.access_grants import AccessGrants
+from open_webui.models.access_grants import AccessGrant, AccessGrants
 from open_webui.models.automations import AutomationRun
 from open_webui.models.chat_messages import (
     AGENT_OUTPUT_INCOMPLETE_ERROR,
@@ -76,6 +77,18 @@ NO_FOLDER_STATUS = 'none'
 # the filter token for that, like NO_FOLDER_STATUS.
 FOLDER_PRIORITIES = ('urgent', 'high', 'medium', 'low')
 NO_FOLDER_PRIORITY = 'none'
+AUTOMATION_LINK_FIELDS = {'automation_id', 'automation_chat_id'}
+
+
+def _with_automation_link(chat: dict, automation_id: str | None = None) -> dict:
+    """A client chat blob cannot establish the server's run relationship."""
+    if not isinstance(chat.get('meta'), dict) and not automation_id:
+        return chat
+    original = chat.get('meta') if isinstance(chat.get('meta'), dict) else {}
+    meta = {k: v for k, v in original.items() if k not in AUTOMATION_LINK_FIELDS}
+    if automation_id:
+        meta['automation_id'] = automation_id
+    return {**chat, 'meta': meta}
 
 
 def _as_seconds(value):
@@ -1386,11 +1399,16 @@ class ChatTable:
         db: AsyncSession | None = None,
         *,
         internal_meta: dict | None = None,
+        automation_id: str | None = None,
         timer_at: int | None = None,
         branch_citations: bool = True,
     ) -> ChatModel | None:
         await self.require_chat_creation_permission(user_id, db=db)
         async with get_async_db_context(db) as session:
+            meta = {k: v for k, v in (internal_meta or {}).items() if k not in AUTOMATION_LINK_FIELDS}
+            # Only the runner supplies this argument. Its run row is written after the reply.
+            if automation_id:
+                meta.update(automation_id=automation_id, automation_chat_id=id)
             chat = ChatModel(
                 **{
                     'id': id,
@@ -1398,10 +1416,10 @@ class ChatTable:
                     'title': self._clean_null_bytes(
                         form_data.chat['title'] if 'title' in form_data.chat else 'New Chat'
                     ),
-                    'chat': self._clean_null_bytes(form_data.chat),
+                    'chat': self._clean_null_bytes(_with_automation_link(form_data.chat, automation_id)),
                     'folder_id': form_data.folder_id,
                     'task_id': form_data.task_id,
-                    'meta': {**(internal_meta or {}), **({'citation_scope': 'branch'} if branch_citations else {})},
+                    'meta': {**meta, **({'citation_scope': 'branch'} if branch_citations else {})},
                     'timer_at': timer_at,
                     'variables': form_data.variables or {},
                     'current_message_id': self.get_current_message_id(form_data.chat),
@@ -1499,7 +1517,7 @@ class ChatTable:
             return list(result.scalars().all())
 
     def _chat_import_form_to_chat_model(self, user_id: str, form_data: ChatImportForm) -> ChatModel:
-        form_data.chat = copy_chat_without_context_state(form_data.chat)
+        form_data.chat = _with_automation_link(copy_chat_without_context_state(form_data.chat))
         id = str(uuid.uuid4())
         chat = ChatModel(
             **{
@@ -1510,7 +1528,8 @@ class ChatTable:
                 'meta': {
                     key: value
                     for key, value in (form_data.meta or {}).items()
-                    if key not in ('agent', 'agent_execution', 'tags', 'creation_fingerprint')
+                    if key not in ('agent', 'agent_execution', 'tags', 'creation_fingerprint', 'run', 'timer_claim_id')
+                    and key not in AUTOMATION_LINK_FIELDS
                 },
                 'variables': form_data.variables or {},
                 'pinned': form_data.pinned,
@@ -1597,7 +1616,8 @@ class ChatTable:
                         chat = {**chat, 'history': {'messages': listed}}
 
                 stored = self._without_history(chat_item.chat or {})
-                updated = {**stored, **chat}
+                automation_id = (chat_item.meta or {}).get('automation_id')
+                updated = _with_automation_link({**stored, **chat}, automation_id)
                 if 'machine_id' in chat:
                     updated.pop('terminal_id', None)  # former name; would otherwise linger in the merge
                 if 'history' in chat:
@@ -2301,9 +2321,6 @@ class ChatTable:
                 history = chat.get('history', {})
                 parent_id = ((history.get('messages') or {}).get(message_id) or {}).get('parentId')
                 deleted_ids = self.delete_message_from_history(history, message_id)
-                execution = await ChatMessages.get_unconfirmed_agent_execution(id, db=session)
-                if execution and execution['message_id'] in deleted_ids:
-                    raise HTTPException(409, 'The agent execution has not confirmed completion.')
                 await ChatMessages.delete_message_ids_by_chat_id(id, deleted_ids, db=session)
                 if not deleted_ids:
                     chat_item.current_message_id = self.get_current_message_id(chat)
@@ -2988,17 +3005,25 @@ class ChatTable:
                 and await has_folder_access(user.id, folder, permission, db)
             ):
                 return True
-        # A run chat is readable by anyone the automation is shared with.
+        # A copied automation_id is not a grant. Older run chats predate the bound creation marker.
         automation_id = (chat.meta or {}).get('automation_id')
-        if automation_id and permission == 'read':
+        if isinstance(automation_id, str) and automation_id and permission == 'read':
             from open_webui.models.automations import Automations
             from open_webui.utils.access_control.automations import has_automation_access
 
+            if chat.meta.get('automation_chat_id') != id:
+                async with get_async_db_context(db) as session:
+                    if not await session.scalar(
+                        select(AutomationRun.id).filter_by(automation_id=automation_id, chat_id=id).limit(1)
+                    ):
+                        return False
             automation = await Automations.get_by_id(automation_id, db=db)
+            # Admin chat access was checked above. Automation management alone cannot reveal chats.
+            reader = SimpleNamespace(id=user.id, role='user') if user.role == 'admin' else user
             if (
                 automation
                 and automation.user_id == chat.user_id
-                and await has_automation_access(user, automation, 'read', db=db)
+                and await has_automation_access(reader, automation, 'read', db=db)
             ):
                 return True
         return False
@@ -3930,24 +3955,16 @@ class ChatTable:
             log.info("Count of chats for folders '%s': %s", folder_ids, count)
             return count
 
-    async def _delete_chats(self, session, chat_ids):
+    async def _delete_chats(self, session, chat_ids, *, expected_ids=None):
+        from open_webui.models.chat_messages import ChatMessages
         from open_webui.models.shared_chats import SharedChat as SharedChatTable
 
-        # Use the same row lock as Agent admission so deletion cannot race a claim.
-        if session.bind.dialect.name == 'sqlite':
-            await session.execute(update(Chat).where(Chat.id.in_(chat_ids)).values(updated_at=Chat.updated_at))
-        else:
-            await session.execute(select(Chat.id).where(Chat.id.in_(chat_ids)).with_for_update())
-        if await session.scalar(
-            select(ChatMessage.id)
-            .where(
-                ChatMessage.chat_id.in_(chat_ids),
-                ChatMessage.meta['agent_execution']['state'].as_string().in_(UNCONFIRMED_AGENT_STATES),
-            )
-            .limit(1)
-        ):
-            await session.rollback()
-            raise HTTPException(409, 'An agent execution has not confirmed completion.')
+        chat_ids = await ChatMessages.lock_for_deletion(session, chat_ids, expected_ids=expected_ids)
+        # A later promotion can legitimately reuse the same deterministic ID.
+        # Remove its previous sharing rights in the transaction with the chat.
+        await session.execute(
+            delete(AccessGrant).where(AccessGrant.resource_type == 'shared_chat', AccessGrant.resource_id.in_(chat_ids))
+        )
         recipients = await delete_resource_comments('chat', chat_ids, db=session)
         await delete_resource_tags('chat', chat_ids, session)
         await session.execute(update(AutomationRun).where(AutomationRun.chat_id.in_(chat_ids)).values(chat_id=None))
@@ -3976,9 +3993,23 @@ class ChatTable:
         except Exception:
             return False
 
-    async def delete_chat_by_id_and_user_id(self, id: str, user_id: str, db: AsyncSession | None = None) -> bool:
+    async def delete_chat_by_id_and_user_id(
+        self, id: str, user_id: str, db: AsyncSession | None = None, *, children: list[str] | None = None
+    ) -> bool:
         try:
             async with get_async_db_context(db) as session:
+                if children is not None:
+                    tree = select(Chat.id).where(
+                        Chat.user_id == user_id,
+                        or_(
+                            Chat.id == id,
+                            and_(
+                                Chat.meta['internal'].as_boolean().is_(True),
+                                Chat.meta['parent_chat_id'].as_string() == id,
+                            ),
+                        ),
+                    )
+                    return bool(await self._delete_chats(session, tree, expected_ids={id, *children}))
                 chat_ids = select(Chat.id).filter_by(id=id, user_id=user_id)
                 return bool(await self._delete_chats(session, chat_ids))
         except HTTPException:
@@ -3986,10 +4017,49 @@ class ChatTable:
         except Exception:
             return False
 
-    async def delete_chats_by_user_id(self, user_id: str, db: AsyncSession | None = None) -> bool:
+    async def delete_container_chats(
+        self,
+        redis,
+        actor_id: str,
+        db: AsyncSession,
+        *,
+        note_ids: list[str],
+        folder_ids: list[str] | None = None,
+        owner_id: str | None = None,
+    ):
+        """Stop and delete the exact chat set before deleting its folders or notes."""
+        from open_webui.runs import stop_item_runs
+
+        internal = Chat.meta['internal'].as_boolean().is_(True)
+        scope = and_(internal, Chat.meta['type'].as_string() == 'note', Chat.meta['note_id'].as_string().in_(note_ids))
+        if folder_ids and owner_id:
+            parents = select(Chat.id).where(Chat.user_id == owner_id, Chat.folder_id.in_(folder_ids))
+            scope = or_(
+                scope,
+                and_(
+                    Chat.user_id == owner_id,
+                    or_(
+                        Chat.folder_id.in_(folder_ids),
+                        and_(internal, Chat.meta['parent_chat_id'].as_string().in_(parents)),
+                    ),
+                ),
+            )
+        expected = dict((await db.execute(select(Chat.id, Chat.user_id).where(scope))).all())
+        for cid, author in expected.items():
+            # Editing a shared note must not confer stop rights over another user's run.
+            if author != actor_id:
+                if await has_active_runs(redis, cid):
+                    raise HTTPException(409, 'Another user has an active reply. Please try deleting again.')
+            elif not (await stop_item_runs(redis, cid)).get('status'):
+                raise HTTPException(409, 'Task cancellation has not finished. Please try deleting again.')
+        await self._delete_chats(db, select(Chat.id).where(scope), expected_ids=set(expected))
+
+    async def delete_chats_by_user_id(
+        self, user_id: str, db: AsyncSession | None = None, *, expected_ids: set[str] | None = None
+    ) -> bool:
         try:
             async with get_async_db_context(db) as session:
-                await self._delete_chats(session, select(Chat.id).filter_by(user_id=user_id))
+                await self._delete_chats(session, select(Chat.id).filter_by(user_id=user_id), expected_ids=expected_ids)
                 return True
         except HTTPException:
             raise
