@@ -284,14 +284,14 @@ class ToolBudgetPlan:
                 else:
                     # Compatibility for trusted callers created before span
                     # annotations. Claim one non-overlapping occurrence per ref.
-                    for slot, (parent, field) in enumerate(slots):
-                        start = parent[field].find(current) if current else -1
+                    for slot, (parent, attr) in enumerate(slots):
+                        start = parent[attr].find(current) if current else -1
                         while start >= 0:
                             end = start + len(current)
                             if not any(start < old_end and end > old_start for old_start, old_end, *_ in changes[slot]):
                                 found = (slot, start, end)
                                 break
-                            start = parent[field].find(current, start + 1)
+                            start = parent[attr].find(current, start + 1)
                         if found:
                             break
                 if found:
@@ -301,8 +301,8 @@ class ToolBudgetPlan:
             for slot, edits in changes.items():
                 if not edits:
                     continue
-                parent, field = slots[slot]
-                original = parent[field]
+                parent, attr = slots[slot]
+                original = parent[attr]
                 delta = 0
                 for start, end, text, ref in sorted(edits, key=lambda item: item[0]):
                     ref['start'], ref['end'] = start + delta, start + delta + len(text)
@@ -310,8 +310,8 @@ class ToolBudgetPlan:
                         ref['_rendered'] = text
                     delta += len(text) - (end - start)
                 for start, end, text, _ in sorted(edits, key=lambda item: item[0], reverse=True):
-                    parent[field] = parent[field][:start] + text + parent[field][end:]
-                changed = changed or parent[field] != original
+                    parent[attr] = parent[attr][:start] + text + parent[attr][end:]
+                changed = changed or parent[attr] != original
             if changed:
                 message.setdefault('_context_original_key', original_key)
         return result
