@@ -94,7 +94,9 @@ def test_compaction_endpoints_require_expected_roles():
         assert 'Depends(get_admin_user)' in ast.unparse(functions[name])
     assert 'Depends(get_verified_user)' in ast.unparse(functions['compact_chat_by_id'])
     assert 'has_active_runs' in ast.unparse(functions['compact_chat_by_id'])
-    assert 'get_accessible_chat_by_id' in ast.unparse(functions['get_chat_context_usage_by_id'])
+    for name in ('get_chat_context_usage_by_id', 'query_chat_context_usage'):
+        assert 'get_chat_metadata_by_id' in ast.unparse(functions[name])
+        assert 'has_chat_access' in ast.unparse(functions[name])
     assert 'get_compaction_models' in ast.unparse(functions['get_chat_context_usage_by_id'])
     assert 'check_model_access' in ast.unparse(functions['get_compaction_models'])
 
@@ -232,7 +234,7 @@ def compaction_app():
     chat = SimpleNamespace(
         id='saved', user_id='owner', chat={'history': {'messages': {}}, 'models': ['model']}, current_message_id='leaf'
     )
-    state = SimpleNamespace(active=False, calls=[], readers={'owner', 'reader', 'member'})
+    state = SimpleNamespace(active=False, calls=[], usage_calls=[], readers={'owner', 'reader', 'member'})
 
     async def verified(authorization: str | None = Header(default=None)):
         if not authorization:
@@ -267,7 +269,8 @@ def compaction_app():
             assert model_id not in request.app.state.MODELS
         return {'compacted': True, 'mode': 'v2'}
 
-    async def usage(chat, model_id, models, *, current_id=None):
+    async def usage(chat, model_id=None, models=None, *, current_id=None):
+        state.usage_calls.append(chat.id)
         return {
             'mode': 'v2',
             'model': model_id,
@@ -285,10 +288,20 @@ def compaction_app():
         router=router,
         Depends=Depends,
         get_verified_user=verified,
+        ChatAccessResponse=dict,
+        AsyncSession=object,
+        get_async_session=lambda: None,
+        shared_chat_response=AsyncMock(side_effect=lambda chat, *a, **kw: {'id': chat.id, 'chat': chat.chat}),
+        apply_response_streams=lambda data, streams: data,
+        get_response_streams_by_chat_id=AsyncMock(return_value=[]),
         Chats=SimpleNamespace(
             get_chat_by_id_and_user_id=owned,
             get_chat_by_id_for_user=accessible,
             get_accessible_chat_by_id=accessible,
+            get_chat_metadata_by_id=AsyncMock(side_effect=lambda cid: chat if cid == chat.id else None),
+            has_chat_access=AsyncMock(
+                side_effect=lambda cid, user, permission='read', **kw: user.id in state.readers and permission == 'read'
+            ),
             get_messages_map_by_chat_id=AsyncMock(return_value={}),
         ),
         ERROR_MESSAGES=SimpleNamespace(NOT_FOUND='not found'),
@@ -313,6 +326,7 @@ def compaction_app():
             'compact_chat_by_id',
             'get_chat_context_usage_by_id',
             'query_chat_context_usage',
+            'get_chat_by_id',
         },
         namespace,
     )
@@ -321,6 +335,29 @@ def compaction_app():
     app.state.MODELS = {'model': {'id': 'model'}, 'private': {'id': 'private'}}
     app.include_router(router)
     return app, state
+
+
+@pytest.mark.asyncio
+async def test_chat_detail_can_defer_usage_without_changing_access_or_default(compaction_app, monkeypatch):
+    import sys
+
+    import httpx
+    from unittest.mock import AsyncMock
+
+    app, state = compaction_app
+    session = SimpleNamespace(ensure_chat_selections=AsyncMock(side_effect=lambda chat: chat))
+    monkeypatch.setitem(sys.modules, 'open_webui.utils.agents.session', session)
+    async with httpx.AsyncClient(transport=httpx.ASGITransport(app=app), base_url='http://test') as client:
+        path = '/saved?include_context_usage=false'
+        assert (await client.get(path, headers={'authorization': 'other'})).status_code == 401
+        headers = {'authorization': 'reader'}
+        detail = (await client.get(path, headers=headers)).json()
+        assert detail['id'] == 'saved' and detail['write_access'] is False
+        assert detail.get('context_usage') is None
+        assert state.usage_calls == []
+        regular = (await client.get('/saved', headers=headers)).json()
+        assert regular['context_usage']['tokens'] == 100
+        assert state.usage_calls == ['saved']
 
 
 @pytest.mark.asyncio

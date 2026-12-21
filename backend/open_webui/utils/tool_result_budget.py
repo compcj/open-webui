@@ -13,6 +13,7 @@ import json
 import logging
 import re
 from dataclasses import dataclass, field
+from functools import cached_property
 
 from fastapi import HTTPException
 
@@ -164,7 +165,6 @@ class ToolEntry:
     key: tuple
     descriptor: dict
     text: str
-    tokens: int
     record: dict | None = None
     rendered: str | None = None
     method: str = 'original'
@@ -175,6 +175,11 @@ class ToolEntry:
     context_id: str | None = None
     reused_projection: bool = False
     reduction_reasons: list[str] = field(default_factory=list)
+
+    @cached_property
+    def tokens(self) -> int:
+        # Stored usage counts the selected payload and never budgets new tools.
+        return v2.estimate_text(self.text)
 
 
 from open_webui.utils.context_scope import request_context_store
@@ -227,20 +232,19 @@ class ToolBudgetPlan:
                 if text and not any(text in parent[field] for parent, field in _text_slots(message)):
                     continue
                 descriptor = {**ref, 'message_id': key[0]}
-                self.entries.setdefault(key, ToolEntry(key, descriptor, text, v2.estimate_text(text)))
+                self.entries.setdefault(key, ToolEntry(key, descriptor, text))
         self.context_store = stores or request_context_store(request)
         self.store = (
             (self.context_store.results if self.context_store else get_tool_result_store()) if self.entries else None
-        )
-        self.selections = (
-            (self.context_store.selections if self.context_store else get_tool_selection_store())
-            if self.entries
-            else None
         )
         self.selection_rows = []
         self.loaded = False
         self.last_batch = None
         self.last_accounting = None
+
+    @cached_property
+    def selections(self):
+        return self.context_store.selections if self.context_store else get_tool_selection_store()
 
     @staticmethod
     def batch_key(entry):
@@ -332,12 +336,15 @@ class ToolBudgetPlan:
         return batches
 
     async def load(self, payload):
-        """One resolver for sends and status: never infer adoption from a cache."""
         if not self.entries:
             self.loaded = True
             return payload
-        self.selection_rows = await self.selections.list_selections(
-            self.state['chat_id'], self.model_id, self.branch_id
+        return await self.load_cached_only(payload)
+
+    async def load_cached_only(self, payload, *, snapshot=None):
+        """Status also needs the last batch when a checkpoint covered every tool."""
+        self.selection_rows, self.last_accounting = await self.selections.resolve_selections(
+            self.state['chat_id'], self.model_id, self.branch_id, snapshot=snapshot
         )
         values = {}
         for row in self.selection_rows:
@@ -351,14 +358,11 @@ class ToolBudgetPlan:
                 entry.rendered = row['text']
                 entry.method = row.get('method', 'original')
                 entry.context_id = row.get('context_id')
-                entry.allocation = row.get('allocation', v2.estimate_text(row['text']))
+                entry.allocation = row['allocation'] if 'allocation' in row else v2.estimate_text(row['text'])
                 if row.get('result_id'):
                     entry.record = {'id': row['result_id']}
                 values[entry.key] = row['text']
         self.loaded = True
-        self.last_accounting = await self.selections.latest_accounting(
-            self.state['chat_id'], self.model_id, self.branch_id
-        )
         return self.replace(payload, values) if values else payload
 
     async def save_original(self, entry):
@@ -367,9 +371,6 @@ class ToolBudgetPlan:
         entry.record = await self.store.save_result(self.state['chat_id'], entry.descriptor, branch_id=self.branch_id)
         if not entry.record:
             raise HTTPException(409, 'Tool output changed or is not saved on this branch; reload the chat and retry')
-
-    async def load_cached_only(self, payload):
-        return await self.load(payload)
 
     def committed_batch_tokens(self, key):
         return sum(
@@ -875,10 +876,7 @@ class ToolBudgetPlan:
                         ),
                     )
                 entry.new_projection = False
-            self.last_accounting = await self.selections.latest_accounting(
-                self.state['chat_id'], self.model_id, self.branch_id
-            )
-            self.selection_rows = await self.selections.list_selections(
+            self.selection_rows, self.last_accounting = await self.selections.resolve_selections(
                 self.state['chat_id'], self.model_id, self.branch_id
             )
             if reports:

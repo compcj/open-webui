@@ -13,11 +13,78 @@ const names = new Set([
 	'handleContextCompactionStatus',
 	'clearContextCompaction'
 ]);
-const declarations = parse(source)
-	.instance!.content.body.flatMap((node: any) => node.declarations ?? [])
+const script = parse(source).instance!.content.body;
+const declarations = script
+	.flatMap((node: any) => node.declarations ?? [])
 	.filter((node: any) => names.has(node.id?.name))
 	.map((node: any) => `const ${source.slice(node.start, node.end)};`)
 	.join('\n');
+
+it('shows a saved chat before usage resolves and refreshes once per load, including same-branch reloads', async () => {
+	const functions = script
+		.flatMap((node: any) => node.declarations ?? [])
+		.filter((node: any) =>
+			['loadChat', 'refreshContextUsage', 'startChatLoad'].includes(node.id?.name)
+		)
+		.map((node: any) => `const ${source.slice(node.start, node.end)};`)
+		.join('\n');
+	const reactive = script.find(
+		(node: any) =>
+			node.type === 'LabeledStatement' &&
+			source.slice(node.start, node.end).includes('contextUsageRequestKey')
+	)!;
+	const body = `
+		const noop = () => {}, tabbed = false, embeddedDraft = null, $mobile = true;
+		const $user = { id: 'owner' }, $models = [{ id: 'model', direct: true }], $machines = [];
+		const $temporaryChat = false, $selectedMachineId = null, temporaryController = {};
+		const chatIdProp = 'saved', $chatId = 'saved', chatId = { set: noop }, chatTitle = chatId;
+		const localStorage = {}, sessionStorage = { getItem: noop }, selectedMachineId = chatId;
+		const $config = {}, machineIdOf = noop, getAgentEnvironment = noop, canFinish = () => false;
+		const cachedChats = new Map(), $pendingChatRequest = null, messageStreams = {}, drainStreamQueues = noop;
+		const noteChatDebug = noop, sanitizeHistory = noop, seedReasoningEffortFromLastUsed = noop;
+		const processNextInQueue = noop, restoreChatInput = noop, getChatInputKey = noop, setDefaults = noop;
+		const updateLastReadAt = noop, parentChatId = null, actorChatPreferences = () => ({ params: {}, legacyReasoning: {} });
+		const getChatById = async () => ({ id: 'saved', user_id: 'owner', chat: {
+			models: ['model'], history: { currentId: 'leaf', messages: { leaf: { role: 'assistant', done: true } } }
+		} });
+		let history = { messages: {}, currentId: null }, loading = true, chatLoadController = new AbortController();
+		let contextUsageRequestKey = '', contextUsageRequestVersion = 0, serverContextUsage;
+		let contextUsageModelId = 'model', contextCompactionMode = 'v2', contextCompactionEnabled = true;
+		let chat, params, machineContext, selectedModels, chatVariables, branchPointMessageId;
+		let reasoningEffortByModel, chatFiles, chatTodos, autoScroll, runIds, cachedHistory;
+		const tick = async () => { ${source.slice(reactive.start, reactive.end)} };
+		${functions}
+		const replaceCachedCopy = async () => loadChat(chatLoadController.signal, await getChatById());
+		return { loadChat, replaceCachedCopy, loading: () => loading, usage: () => serverContextUsage };
+	`;
+	const pending: ((usage: any) => void)[] = [];
+	const query = vi.fn((...args: any[]) => new Promise((resolve) => pending.push(resolve)));
+	const chat = new Function(
+		'getChatContextUsage',
+		transpileModule(body, { compilerOptions: { target: ScriptTarget.ES2022 } }).outputText
+	)(query);
+	const first = chat.loadChat();
+	await vi.waitFor(() => expect(query).toHaveBeenCalled());
+	expect(chat.loading()).toBe(false);
+	expect(query).toHaveBeenCalledTimes(1);
+	expect(query.mock.calls[0].slice(1, 5)).toEqual([
+		'saved',
+		'model',
+		'leaf',
+		{ id: 'model', direct: true }
+	]);
+	await first;
+	await chat.replaceCachedCopy();
+	expect(query).toHaveBeenCalledTimes(1);
+	await chat.loadChat();
+	expect(query).toHaveBeenCalledTimes(2);
+	expect(query.mock.calls[0][5].aborted).toBe(true);
+	pending[1]({ tokens: 20 });
+	await vi.waitFor(() => expect(chat.usage()).toEqual({ tokens: 20 }));
+	pending[0]({ tokens: 500 });
+	await Promise.all(query.mock.results.map((result) => result.value));
+	expect(chat.usage()).toEqual({ tokens: 20 });
+});
 
 const createChat = () => {
 	const toast = { loading: vi.fn(() => 'toast'), success: vi.fn(), error: vi.fn() };

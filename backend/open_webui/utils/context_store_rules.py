@@ -23,9 +23,12 @@ def record_dict(value):
     return copy.deepcopy(value if isinstance(value, dict) else vars(value))
 
 
+def _source_bytes(value) -> bytes:
+    return json.dumps(value, ensure_ascii=False, sort_keys=True, separators=(',', ':'), default=str).encode('utf-8')
+
+
 def source_digest(value) -> str:
-    encoded = json.dumps(value, ensure_ascii=False, sort_keys=True, separators=(',', ':'), default=str)
-    return hashlib.sha256(encoded.encode('utf-8')).hexdigest()
+    return hashlib.sha256(_source_bytes(value)).hexdigest()
 
 
 def branch_chain(messages: dict, branch_id: str) -> list[dict] | None:
@@ -42,63 +45,74 @@ def branch_chain(messages: dict, branch_id: str) -> list[dict] | None:
     return list(reversed(chain))
 
 
-def source_state(snapshot: dict | None, descriptor: dict, branch_id: str) -> tuple[str, str] | None:
-    from open_webui.utils.tool_result_sources import source_text
+class _BranchSources:
+    """Share ancestor hashing only within one validation of one snapshot."""
 
-    if not snapshot:
-        return None
-    chain = branch_chain(snapshot['messages_map'], branch_id)
-    if not chain:
-        return None
+    def __init__(self, snapshot, branch_id):
+        self.chain = (branch_chain(snapshot['messages_map'], branch_id) if snapshot else None) or []
+        self.ranks = {message['id']: i for i, message in enumerate(self.chain)}
+        self._prefixes = [hashlib.sha256(b'{"ancestors":[')]
+        self._outputs = {}
+
+    def result(self, index, output_id):
+        from open_webui.utils.tool_result_sources import index_sources
+
+        if index not in self._outputs:
+            self._outputs[index] = index_sources(self.chain[index])
+        return self._outputs[index].get(output_id)
+
+    def fingerprint(self, index, identity, source_hash):
+        # Match the persisted, sorted JSON exactly. Each prefix stops before the
+        # originating assistant so later appends to that reply remain valid.
+        while len(self._prefixes) <= index:
+            i = len(self._prefixes) - 1
+            message = self.chain[i]
+            ancestor = {
+                key: message.get(key)
+                for key in ('id', 'parentId', 'parent_id', 'role', 'content', 'output', 'tool_calls', 'files')
+            }
+            ancestor['tool_results'] = (
+                message.get('tool_results') or (message.get('meta') or {}).get('tool_results') or []
+            )
+            prefix = self._prefixes[-1].copy()
+            if i:
+                prefix.update(b',')
+            prefix.update(_source_bytes(ancestor))
+            self._prefixes.append(prefix)
+
+        source = self.chain[index]
+        parent = source.get('parentId') or source.get('parent_id')
+        tail = _source_bytes({'parent': parent, 'source': identity, 'source_hash': source_hash})
+        digest = self._prefixes[index].copy()
+        digest.update(b'],')
+        digest.update(tail[1:])  # Omit the opening brace of the remaining fields.
+        return digest.hexdigest()
+
+
+def source_state(snapshot: dict | None, descriptor: dict, branch_id: str) -> tuple[str, str] | None:
+    return _source_state(_BranchSources(snapshot, branch_id), descriptor)
+
+
+def _source_state(branch: _BranchSources, descriptor: dict) -> tuple[str, str] | None:
     message_id, output_id = descriptor.get('message_id'), descriptor.get('output_id')
-    source_index = next((i for i, message in enumerate(chain) if message['id'] == message_id), None)
-    if source_index is None:
+    source_index = branch.ranks.get(message_id)
+    if source_index is None or branch.chain[source_index].get('role') != 'assistant':
         return None
-    message = chain[source_index]
-    if message.get('role') != 'assistant':
+    result = branch.result(source_index, output_id)
+    if result is None:
         return None
-    text = source_text(message, output_id)
-    if text is None or text != descriptor.get('text'):
+    item, text = result
+    if text != descriptor.get('text'):
         return None
-    items = [
-        item
-        for index, item in enumerate(message.get('output') or [])
-        if isinstance(item, dict) and (item.get('id') or f'output-{index}') == output_id
-    ]
-    if not items:
-        sidecars = message.get('tool_results') or (message.get('meta') or {}).get('tool_results') or []
-        items = [item for item in sidecars if item.get('id') == output_id]
-    if len(items) != 1:
-        return None
-    item = items[0]
     if item.get('call_id') and item['call_id'] != descriptor.get('call_id'):
         return None
     provenance = item.get('tool_result') or item
     for key in ('batch_id', 'name', 'kind'):
         if key in provenance and provenance[key] != descriptor.get(key):
             return None
-    identity = {key: descriptor[key] for key in ('message_id', 'output_id', 'call_id', 'batch_id', 'name', 'kind')}
-    # Only the selected source is immutable on its originating assistant. Later
-    # output/content appended to that assistant must not invalidate earlier tools.
-    ancestors = [
-        {
-            **{
-                key: message.get(key)
-                for key in ('id', 'parentId', 'parent_id', 'role', 'content', 'output', 'tool_calls', 'files')
-            },
-            'tool_results': message.get('tool_results') or (message.get('meta') or {}).get('tool_results') or [],
-        }
-        for message in chain[:source_index]
-    ]
+    identity = {key: descriptor[key] for key in SOURCE_KEYS}
     source_hash = source_digest(text)
-    return source_hash, source_digest(
-        {
-            'ancestors': ancestors,
-            'source': identity,
-            'source_hash': source_hash,
-            'parent': message.get('parentId') or message.get('parent_id'),
-        }
-    )
+    return source_hash, branch.fingerprint(source_index, identity, source_hash)
 
 
 def _chain_ids(snapshot, branch_id):
@@ -109,18 +123,16 @@ def _chain_ids(snapshot, branch_id):
 SOURCE_KEYS = ('message_id', 'output_id', 'call_id', 'batch_id', 'name', 'kind')
 
 
-def stored_source(snapshot, selection, branch_id):
-    from open_webui.utils.tool_result_sources import source_text
-
-    selection = record(selection)
-    if not snapshot:
+def stored_source(branch, selection):
+    index = branch.ranks.get(selection.message_id)
+    if index is None:
         return None
-    message = snapshot['messages_map'].get(selection.message_id)
-    if not message:
+    result = branch.result(index, selection.output_id)
+    if result is None:
         return None
     descriptor = {key: getattr(selection, key) for key in SOURCE_KEYS}
-    descriptor['text'] = source_text(message, selection.output_id)
-    state = source_state(snapshot, descriptor, branch_id)
+    descriptor['text'] = result[1]
+    state = _source_state(branch, descriptor)
     if state != (selection.source_hash, selection.source_fingerprint):
         return None
     return SimpleNamespace(
@@ -133,14 +145,14 @@ def stored_source(snapshot, selection, branch_id):
     )
 
 
-def source_for_descriptor(snapshot, chat_id, descriptor, branch_id, results):
+def source_for_descriptor(branch, chat_id, descriptor, results):
     if not isinstance(descriptor, dict) or any(
         not isinstance(descriptor.get(k), str) or not descriptor[k] for k in SOURCE_KEYS
     ):
         return None
     if not isinstance(descriptor.get('text'), str):
         return None
-    state = source_state(snapshot, descriptor, branch_id)
+    state = _source_state(branch, descriptor)
     if state is None:
         return None
     result = next(
@@ -165,19 +177,19 @@ def source_for_descriptor(snapshot, chat_id, descriptor, branch_id, results):
 
 
 def effective_selections(snapshot, chat_id, model_id, branch_id, selections, contexts):
-    chain = _chain_ids(snapshot, branch_id)
-    if not chain:
+    branch = _BranchSources(snapshot, branch_id)
+    ranks = branch.ranks
+    if not ranks:
         return {}
-    ranks = {anchor: rank for rank, anchor in enumerate(chain)}
     context_map = {item['id']: record(item) for item in contexts}
     rows = [
         (record(item), context_map.get(item.get('context_id')))
         for item in selections
-        if item['chat_id'] == chat_id and item['model_id'] == model_id and item['branch_anchor_id'] in chain
+        if item['chat_id'] == chat_id and item['model_id'] == model_id and item['branch_anchor_id'] in ranks
     ]
     valid = []
     for selection, context in rows:
-        raw = stored_source(snapshot, selection, branch_id)
+        raw = stored_source(branch, selection)
         if raw is None:
             continue
         if selection.state not in {'pending', 'prepared'}:
@@ -187,7 +199,7 @@ def effective_selections(snapshot, chat_id, model_id, branch_id, selections, con
             or context.result_id != raw.result_id
             or context.chat_id != chat_id
             or context.model_id != model_id
-            or context.branch_id not in chain
+            or context.branch_id not in ranks
             or ranks[context.branch_id] > ranks[selection.branch_anchor_id]
         ):
             continue
@@ -268,9 +280,10 @@ def pending_selection_transition(
 ):
     if not isinstance(model_id, str) or not model_id or not isinstance(descriptors, list):
         return None
-    if not _chain_ids(snapshot, branch_id):
+    branch = _BranchSources(snapshot, branch_id)
+    if not branch.chain:
         return None
-    sources = [source_for_descriptor(snapshot, chat_id, data, branch_id, results) for data in descriptors]
+    sources = [source_for_descriptor(branch, chat_id, data, results) for data in descriptors]
     if any(raw is None for raw in sources):
         return None
     effective = effective_selections(snapshot, chat_id, model_id, branch_id, selections, contexts)
@@ -307,8 +320,8 @@ def prepare_selection_transition(
     new_id = new_id or (lambda: str(uuid.uuid4()))
     context_map = {item['id']: record(item) for item in contexts}
     original_rows = {item['id']: item for item in selections}
-    chain = _chain_ids(snapshot, branch_id)
-    if not chain:
+    branch = _BranchSources(snapshot, branch_id)
+    if not branch.chain:
         return None
     # Validate every loaded source, including history-only sends
     # and sibling outputs omitted from this batch's choices. A new
@@ -316,7 +329,7 @@ def prepare_selection_transition(
     # registration was invalidated by an edit during generation.
     for expected in expected_sources:
         source = SimpleNamespace(**{**expected, 'chat_id': chat_id})
-        if stored_source(snapshot, source, branch_id) is None:
+        if stored_source(branch, source) is None:
             return None
     effective = effective_selections(snapshot, chat_id, model_id, branch_id, selections, contexts)
     selected, newly_prepared = [], {}
@@ -324,7 +337,7 @@ def prepare_selection_transition(
     for choice in choices:
         if not isinstance(choice, dict):
             return None
-        raw = source_for_descriptor(snapshot, chat_id, choice.get('descriptor'), branch_id, results)
+        raw = source_for_descriptor(branch, chat_id, choice.get('descriptor'), results)
         if raw is None:
             return None
         existing = effective.get(raw.id)
@@ -350,7 +363,7 @@ def prepare_selection_transition(
                 or context.result_id != raw.result_id
                 or context.chat_id != chat_id
                 or context.model_id != model_id
-                or context.branch_id not in chain
+                or context.branch_id not in branch.ranks
                 or context.method != method
                 or context.original_tokens != values['original_tokens']
                 or context.processed_tokens != values['processed_tokens']
@@ -485,8 +498,17 @@ def prepare_selection_transition(
     }
 
 
+def resolve_selections(snapshot, chat_id, model_id, branch_id, selections, contexts):
+    """Read replay text and its accounting from the same validated branch."""
+    effective = effective_selections(snapshot, chat_id, model_id, branch_id, selections, contexts)
+    return (
+        [resolved_selection(*item) for item in effective.values()],
+        latest_valid_accounting(snapshot, effective, chat_id, model_id, branch_id),
+    )
+
+
 def latest_valid_accounting(snapshot, effective, chat_id, model_id, branch_id):
-    chain = _chain_ids(snapshot, branch_id)
+    branch = _BranchSources(snapshot, branch_id)
     reports = [
         item[0].batch_report
         for item in effective.values()
@@ -502,7 +524,7 @@ def latest_valid_accounting(snapshot, effective, chat_id, model_id, branch_id):
         reverse=True,
     )
     for report in reports:
-        if report.get('model') != model_id or report.get('branch_id') not in chain:
+        if report.get('model') != model_id or report.get('branch_id') not in branch.ranks:
             continue
         batch = report.get('last_tool_batch') or {}
         refs = report.get('source_refs') or []
@@ -510,7 +532,7 @@ def latest_valid_accounting(snapshot, effective, chat_id, model_id, branch_id):
             continue
         valid = True
         for ref in refs:
-            raw = stored_source(snapshot, SimpleNamespace(**ref, chat_id=chat_id), branch_id)
+            raw = stored_source(branch, SimpleNamespace(**ref, chat_id=chat_id))
             if (
                 raw is None
                 or raw.message_id != batch.get('source_message_id')

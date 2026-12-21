@@ -1950,7 +1950,7 @@ async def get_v2_chat_context_usage(
             stored_summary_models=summary_stored,
             stores=context_store,
         )
-        payload = await plan.load_cached_only(payload)
+        payload = await plan.load_cached_only(payload, snapshot=snapshot)
         accounting = [
             entry
             for message in raw
@@ -1999,11 +1999,7 @@ async def get_v2_chat_context_usage(
                 'original_tokens': sum(item.get('original_tokens', 0) for item in by_result.values()),
                 'processed_tokens': sum(item.get('processed_tokens', 0) for item in by_result.values()),
             }
-    if settings.tool_budget_enabled:
-        from open_webui.utils.tool_result_budget import get_tool_selection_store
-
-        selection_store = context_store.selections if context_store is not None else get_tool_selection_store()
-        committed = await selection_store.latest_accounting(chat.id, model_id, branch_id)
+        committed = plan.last_accounting
         if committed:
             last_batch = copy.deepcopy(committed['last_tool_batch'])
         elif last_batch:
@@ -2011,8 +2007,9 @@ async def get_v2_chat_context_usage(
             # Pre-selection records cannot establish which version was sent.
             last_batch['complete'] = False
     single_limit, batch_limit = tool_limits(budget.context_window, settings)
+    tokens = await asyncio.to_thread(estimate_payload_tokens, payload)
     return {
-        **usage_data(estimate_payload_tokens(payload), budget, model_id, source='estimated:stored-history'),
+        **usage_data(tokens, budget, model_id, source='estimated:stored-history'),
         'branch_id': branch_id,
         'tool_budget_enabled': settings.tool_budget_enabled,
         'tool_result_percent': settings.tool_result_percent,

@@ -641,6 +641,7 @@
 	let contextUsageRequestVersion = 0;
 	const refreshContextUsage = async (id: string, model: string, branchId: string) => {
 		const version = ++contextUsageRequestVersion;
+		const signal = chatLoadController.signal;
 		serverContextUsage = null;
 		try {
 			const usage =
@@ -655,25 +656,31 @@
 							id,
 							model,
 							branchId,
-							($models ?? []).find((item) => item.id === model)
+							($models ?? []).find((item) => item.id === model),
+							signal
 						);
 			if (
+				!signal.aborted &&
 				version === contextUsageRequestVersion &&
 				id === $chatId &&
+				model === contextUsageModelId &&
 				branchId === history.currentId
 			) {
 				serverContextUsage =
 					temporaryController.chatId === id && usage ? { ...usage, branch_id: branchId } : usage;
 			}
 		} catch (error) {
-			console.debug('Unable to load context usage', error);
+			if (!signal.aborted) console.debug('Unable to load context usage', error);
 		}
 	};
 	$: {
-		const key = `${$chatId}:${contextUsageModelId}:${contextCompactionMode}:${history.currentId ?? ''}`;
+		const key = loading
+			? ''
+			: JSON.stringify([$chatId, contextUsageModelId, contextCompactionMode, history.currentId]);
 		if (key !== contextUsageRequestKey) {
 			contextUsageRequestKey = key;
 			if (
+				!loading &&
 				$chatId &&
 				history.currentId &&
 				contextUsageModelId &&
@@ -1801,7 +1808,6 @@
 			todos: chatTodos,
 			run_ids: [],
 			stream_sequences: undefined,
-			context_usage: serverContextUsage,
 			current_message_id: history.currentId,
 			chat: {
 				...chat.chat,
@@ -2737,7 +2743,6 @@
 					return;
 				}
 				chat = fresh;
-				serverContextUsage = fresh.context_usage ?? null;
 				mergeChatMessages(fresh.chat.history, baseline);
 				await drainStreamQueues(id, false);
 			} catch (error) {
@@ -4828,6 +4833,13 @@
 				if (chat?.current_message_id && history?.messages?.[chat.current_message_id]) {
 					history.currentId = chat.current_message_id;
 				}
+				// Explicit reloads (including manual compaction) may keep the branch.
+				// Replacing a cached copy reuses the current branch's usage request.
+				if (!fresh) {
+					contextUsageRequestVersion += 1;
+					contextUsageRequestKey = '';
+					serverContextUsage = null;
+				}
 				for (const [messageId, sequence] of Object.entries(loadedSequences)) {
 					const localSequence = messageStreams[messageId]?.sequence;
 					if (
@@ -4882,8 +4894,6 @@
 
 				// Load tasks from chat-level DB field
 				chatTodos = chat?.todos ?? [];
-				contextUsageRequestVersion += 1;
-				serverContextUsage = contextCompactionMode === 'v2' ? null : (chat?.context_usage ?? null);
 
 				if (!fresh) autoScroll = true;
 				await tick();
@@ -4932,17 +4942,6 @@
 				}
 
 				await tick();
-				// Reloads also follow manual compaction. Query with the current
-				// browser descriptor so generic embedded usage cannot replace it.
-				if (
-					$chatId === chat?.id &&
-					history.currentId &&
-					contextUsageModelId &&
-					contextCompactionEnabled
-				) {
-					await refreshContextUsage($chatId, contextUsageModelId, history.currentId);
-				}
-
 				if (signal.aborted) return;
 				if (loading) {
 					if (chatIdProp && !$temporaryChat) updateLastReadAt(chatIdProp);

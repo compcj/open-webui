@@ -11,11 +11,9 @@ from open_webui.utils.context_store_errors import ContextConflict, ContextGone, 
 from open_webui.utils.context_store_rules import (
     SOURCE_KEYS,
     branch_chain,
-    effective_selections,
-    latest_valid_accounting,
     pending_selection_transition,
     prepare_selection_transition,
-    resolved_selection,
+    resolve_selections,
     source_state,
     source_digest,
 )
@@ -365,12 +363,16 @@ class TemporaryContextAdapter:
         _, result = await self._write(write)
         return result
 
-    async def list_selections(self, chat_id, model_id, branch_id):
+    async def resolve_selections(self, chat_id, model_id, branch_id, *, snapshot=None):
         self._key(chat_id)
+        # Recheck the live scope and use the snapshot in the same atomic document.
         doc = await self._read()
         snapshot, selections, contexts, _ = self._selection_inputs(doc)
-        effective = effective_selections(snapshot, chat_id, model_id, branch_id, selections, contexts)
-        return [resolved_selection(*item) for item in effective.values()]
+        return resolve_selections(snapshot, chat_id, model_id, branch_id, selections, contexts)
+
+    async def list_selections(self, chat_id, model_id, branch_id):
+        rows, _ = await self.resolve_selections(chat_id, model_id, branch_id)
+        return rows
 
     async def prepare_selections(
         self, chat_id, model_id, *, branch_id, choices, batch_reports, validate=None, expected_sources=()
@@ -403,11 +405,8 @@ class TemporaryContextAdapter:
         return result
 
     async def latest_accounting(self, chat_id, model_id, branch_id):
-        self._key(chat_id)
-        doc = await self._read()
-        snapshot, selections, contexts, _ = self._selection_inputs(doc)
-        effective = effective_selections(snapshot, chat_id, model_id, branch_id, selections, contexts)
-        return latest_valid_accounting(snapshot, effective, chat_id, model_id, branch_id)
+        _, accounting = await self.resolve_selections(chat_id, model_id, branch_id)
+        return accounting
 
     def _reply(self, doc, reply_id, *, allow_done=False):
         if not self.scope.task_id or reply_id != self.scope.reply_id:

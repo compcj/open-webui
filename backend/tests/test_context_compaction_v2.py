@@ -34,9 +34,7 @@ class IsolatedCase(unittest.TestCase):
             patch.object(
                 tool,
                 'get_tool_selection_store',
-                return_value=SimpleNamespace(
-                    list_selections=AsyncMock(return_value=[]), latest_accounting=AsyncMock(return_value=None)
-                ),
+                return_value=SimpleNamespace(resolve_selections=AsyncMock(return_value=([], None))),
             )
         )
 

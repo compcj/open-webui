@@ -57,11 +57,22 @@ describe('compaction branch scope', () => {
 vi.mock('$lib/constants', () => ({ WEBUI_API_BASE_URL: '/api/v1' }));
 vi.mock('$lib/utils', () => ({ getTimeRange: vi.fn() }));
 
-import { compactChatById, getChatContextUsage } from '$lib/apis/chats';
+import { compactChatById, getChatById, getChatContextUsage } from '$lib/apis/chats';
 
 describe('compaction browser connection requests', () => {
 	afterEach(() => {
 		vi.unstubAllGlobals();
+	});
+
+	it('defers the generic history estimate and cancels the branch query on navigation', async () => {
+		const fetchMock = vi.fn(async (_url: string, _options: RequestInit) => new Response('{}'));
+		vi.stubGlobal('fetch', fetchMock);
+		const controller = new AbortController();
+		await getChatById('token', 'saved', controller.signal);
+		expect(fetchMock.mock.calls[0][0]).toBe('/api/v1/chats/saved?include_context_usage=false');
+		await getChatContextUsage('token', 'saved', 'model', 'leaf', undefined, controller.signal);
+		controller.abort();
+		expect(fetchMock.mock.calls[1][1].signal?.aborted).toBe(true);
 	});
 
 	it('uses an explicit branch query and sends direct metadata only for browser models', async () => {

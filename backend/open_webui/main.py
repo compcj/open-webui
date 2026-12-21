@@ -2616,15 +2616,18 @@ async def list_tasks_by_chat_id_endpoint(request: Request, chat_id: str, user=De
         owner_id = owner['user_id'] if owner else await get_user_id_from_session_pool(socket_id)
         if owner_id != user.id:
             return {'task_ids': []}
-    else:
-        chat = await Chats.get_accessible_chat_by_id(chat_id, user, permission='write')
-        if chat is None:
-            return {'task_ids': []}
+    elif not await Chats.has_chat_access(chat_id, user, permission='write'):
+        return {'task_ids': []}
 
     task_ids = await list_run_ids_by_item_id(request.app.state.redis, chat_id)
 
     if not socket_id:
-        task_ids = await Chats.filter_task_ids_by_user_id(chat, user.id, task_ids)
+        if task_ids:
+            # Only active runs need reply authors from the saved history.
+            chat = await Chats.get_accessible_chat_by_id(chat_id, user, permission='write')
+            if chat is None:
+                return {'task_ids': []}
+            task_ids = await Chats.filter_task_ids_by_user_id(chat, user.id, task_ids)
         execution = await ChatMessages.get_unconfirmed_agent_execution(chat_id)
         if execution and execution.get('user_id') == user.id and execution['task_id'] not in task_ids:
             task_ids.append(execution['task_id'])

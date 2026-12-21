@@ -90,13 +90,15 @@ export const getChatContextUsage = async (
 	id: string,
 	model: string,
 	messageId: string,
-	modelItem?: any
+	modelItem?: any,
+	signal?: AbortSignal
 ) => {
 	const direct = modelItem?.direct === true;
 	const query = new URLSearchParams({ model, message_id: messageId });
 	const response = await fetch(
 		`${WEBUI_API_BASE_URL}/chats/${encodeURIComponent(id)}/context-usage${direct ? '' : `?${query}`}`,
 		{
+			signal,
 			method: direct ? 'POST' : 'GET',
 			headers: {
 				Accept: 'application/json',
@@ -922,7 +924,9 @@ export const getChatListByTagName = async (token: string = '', tagName: string) 
 export const getChatById = async (token: string, id: string, signal?: AbortSignal) => {
 	let error = null;
 
-	const res = await fetch(`${WEBUI_API_BASE_URL}/chats/${id}`, {
+	// Chat requests usage separately for the viewer's active model and branch.
+	const url = `${WEBUI_API_BASE_URL}/chats/${encodeURIComponent(id)}?include_context_usage=false`;
+	const res = await fetch(url, {
 		signal,
 		method: 'GET',
 		headers: {

@@ -17,6 +17,9 @@ class MemorySelections:
         self.accounting = None
         self.model = None
 
+    async def resolve_selections(self, *args, snapshot=None):
+        return await self.list_selections(*args), await self.latest_accounting(*args)
+
     async def list_selections(self, *args):
         if self.model is not None and args[1] != self.model:
             return []

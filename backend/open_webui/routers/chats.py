@@ -1743,8 +1743,9 @@ async def get_chat_context_usage_by_id(
     message_id: str | None = None,
     user=Depends(get_verified_user),
 ):
-    chat = await Chats.get_accessible_chat_by_id(id, user)
-    if not chat:
+    # The estimator reads the selected branch from chat_message itself.
+    chat = await Chats.get_chat_metadata_by_id(id)
+    if not chat or not await Chats.has_chat_access(id, user, chat=chat):
         raise HTTPException(status_code=401, detail=ERROR_MESSAGES.NOT_FOUND)
     model = model or next(iter((chat.chat or {}).get('models') or []), None)
     if not model:
@@ -1757,8 +1758,8 @@ async def get_chat_context_usage_by_id(
 async def query_chat_context_usage(
     id: str, request: Request, form_data: ContextUsageForm, user=Depends(get_verified_user)
 ):
-    chat = await Chats.get_accessible_chat_by_id(id, user)
-    if not chat:
+    chat = await Chats.get_chat_metadata_by_id(id)
+    if not chat or not await Chats.has_chat_access(id, user, chat=chat):
         raise HTTPException(status_code=401, detail=ERROR_MESSAGES.NOT_FOUND)
     # This only estimates stored history: unlike manual compaction it never
     # dispatches to a browser, so it also works before a socket reconnects.
@@ -1772,6 +1773,7 @@ async def get_chat_by_id(
     request: Request,
     user=Depends(get_verified_user),
     db: AsyncSession = Depends(get_async_session),
+    include_context_usage: bool = True,
 ):
     chat = await Chats.get_accessible_chat_by_id(
         id,
@@ -1789,7 +1791,8 @@ async def get_chat_by_id(
             data,
             await get_response_streams_by_chat_id(request.app.state.redis, id),
         )
-        data['context_usage'] = await get_chat_context_usage(chat, models=request.app.state.MODELS)
+        if include_context_usage:
+            data['context_usage'] = await get_chat_context_usage(chat, models=request.app.state.MODELS)
         data['run_ids'] = (
             await Chats.filter_run_ids_by_user_id(
                 chat, user.id, await list_run_ids_by_item_id(request.app.state.redis, id)
@@ -2862,13 +2865,7 @@ async def update_chat_folder_id_by_id(
 
 @router.get('/{id}/tags', response_model=list[TagModel])
 async def get_chat_tags_by_id(id: str, user=Depends(get_verified_user), db: AsyncSession = Depends(get_async_session)):
-    chat = await Chats.get_accessible_chat_by_id(
-        id,
-        user,
-        db=db,
-    )
-
-    if chat:
+    if await Chats.has_chat_access(id, user, db=db):
         return await Tags.get_tags_by_resource('chat', id, db=db)
     else:
         raise HTTPException(status_code=status.HTTP_401_UNAUTHORIZED, detail=ERROR_MESSAGES.NOT_FOUND)

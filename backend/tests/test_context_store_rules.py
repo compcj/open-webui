@@ -2,6 +2,8 @@
 
 import copy
 import importlib
+import json
+from types import SimpleNamespace
 
 import pytest
 from sqlalchemy import select
@@ -157,3 +159,103 @@ def test_branch_validation_rejects_cycles_dangling_and_preserves_empty_results()
     assert module.branch_chain(snapshot['messages_map'], 'a') is None
     source['parentId'] = 'missing'
     assert module.branch_chain(snapshot['messages_map'], 'a') is None
+
+
+def test_long_branch_resolves_existing_fingerprints_with_linear_serialization(monkeypatch):
+    module = rules()
+    messages, ancestors, selections = {}, [], []
+    parent = None
+    for i in range(40):
+        mid = f'm{i}'
+        text = f'结果 {i} "quoted"\n' * 80
+        identity = dict(message_id=mid, output_id='out', call_id='call', batch_id='batch', name='tool', kind='native')
+        source_hash = module.source_digest(text)
+        # This is the persisted format, including empty ancestors on the root.
+        fingerprint = module.source_digest(
+            dict(ancestors=ancestors, parent=parent, source=identity, source_hash=source_hash)
+        )
+        selections.append(
+            dict(
+                **identity,
+                id=f's{i}',
+                source_hash=source_hash,
+                source_fingerprint=fingerprint,
+                chat_id='chat',
+                model_id='model',
+                branch_anchor_id=mid,
+                state='prepared',
+                context_id=None,
+                result_id=None,
+            )
+        )
+        messages[mid] = dict(
+            id=mid,
+            parentId=parent,
+            role='assistant',
+            content=f'reply {i}',
+            output=[dict(id='out', type='function_call_output', call_id='call', output=text)],
+            meta={'tool_results': [{'id': 'other', 'text': 'sidecar'}]},
+        )
+        ancestors.append(
+            dict(
+                **{k: v for k, v in messages[mid].items() if k != 'meta'},
+                parent_id=None,
+                tool_calls=None,
+                files=None,
+                tool_results=messages[mid]['meta']['tool_results'],
+            )
+        )
+        parent = mid
+
+    encoded = 0
+
+    def dumps(*args, **kwargs):
+        nonlocal encoded
+        result = json.dumps(*args, **kwargs)
+        encoded += len(result)
+        return result
+
+    monkeypatch.setattr(module, 'json', SimpleNamespace(dumps=dumps))
+    snapshot = {'messages_map': messages}
+    effective = module.effective_selections(snapshot, 'chat', 'model', parent, reversed(selections), [])
+    assert set(effective) == {row['source_fingerprint'] for row in selections}
+    assert encoded <= 4 * len(json.dumps(messages, ensure_ascii=False))
+    messages['m1']['content'] = 'edited'
+    remaining = module.effective_selections(snapshot, 'chat', 'model', parent, selections, [])
+    assert {raw.message_id for _, raw, _ in remaining.values()} == {'m0', 'm1'}
+
+
+def test_many_tools_in_one_reply_scan_outputs_once_and_reject_ambiguous_ids():
+    module = rules()
+
+    class Outputs(list):
+        scans = 0
+
+        def __iter__(self):
+            self.scans += 1
+            return super().__iter__()
+
+    output = Outputs()
+    descriptors = []
+    for i in range(100):
+        call_id, output_id = f'call-{i}', f'out-{i}'
+        output.append(dict(type='function_call_output', call_id=call_id, id=output_id, output=str(i)))
+        descriptors.append(
+            dict(
+                message_id='a',
+                output_id=output_id,
+                call_id=call_id,
+                name='test',
+                batch_id='b',
+                kind='native',
+                text=str(i),
+            )
+        )
+    snapshot = {'messages_map': {'a': {'role': 'assistant', 'output': output}}}
+    rows = module.pending_selection_transition(snapshot, 'chat', 'model', 'a', [], [], [], descriptors)
+    assert len(rows) == len(descriptors)
+    output.append(output[0])
+    output.scans = 0
+    effective = module.effective_selections(snapshot, 'chat', 'model', 'a', rows, [])
+    assert {raw.text for _, raw, _ in effective.values()} == {str(i) for i in range(1, 100)}
+    assert output.scans == 1

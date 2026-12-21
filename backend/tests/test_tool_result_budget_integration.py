@@ -4,12 +4,51 @@ import asyncio
 import copy
 import importlib
 import json
+import threading
 from types import SimpleNamespace
 from unittest.mock import AsyncMock, patch
 
 import pytest
 import pytest_asyncio
+from sqlalchemy import event
 from test_tool_result_storage import database, edit, descriptor
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize('projected', [False, True])
+async def test_stored_usage_reads_history_once_and_counts_only_replayed_text(database, monkeypatch, projected):
+    from open_webui.utils import context_compaction_v2 as v2
+    from test_tool_result_selections import candidate, choice, report
+
+    db = database
+    context = await candidate(db) if projected else None
+    assert await db.selections.register_pending('chat', 'model', [descriptor(db)], branch_id='a')
+    batch = report(db) if projected else report(db, method='original', processed=1000)
+    await db.selections.prepare_selections(
+        'chat', 'model', branch_id='leaf', choices=[choice(db, context)], batch_reports=[batch]
+    )
+    payload = {'messages': [{'role': 'tool', 'content': db.text, '_tool_result_refs': [descriptor(db)]}]}
+    monkeypatch.setattr(v2, 'load_compaction_settings', AsyncMock(return_value=v2.CompactionSettings(mode='v2')))
+    monkeypatch.setattr(v2, 'load_stored_models', AsyncMock(return_value={}))
+    monkeypatch.setattr(v2, '_history_payload', AsyncMock(return_value=(payload, v2.branch_messages(db.raw, 'leaf'))))
+    reads, encoded = [], []
+
+    def before_execute(conn, clause, *args):
+        if clause.is_select:
+            reads.extend(table.name for table in clause.get_final_froms())
+
+    def encode(text, **kwargs):
+        encoded.append((text, threading.get_ident()))
+        return range(len(text))
+
+    event.listen(db.sessions.kw['bind'].sync_engine, 'before_execute', before_execute)
+    monkeypatch.setattr(v2, 'token_encoder', lambda: SimpleNamespace(encode=encode))
+    usage = await v2.get_v2_chat_context_usage(SimpleNamespace(id='chat'), 'model', {'model': {}})
+    assert usage['last_tool_batch']['decision_id'] == 'decision'
+    assert reads.count('chat') == reads.count('chat_message') == reads.count('chat_tool_result_selection') == 1
+    assert [text for text, _ in encoded if text in (db.text, 'summary')] == ['summary' if projected else db.text]
+    assert all(thread != threading.get_ident() for _, thread in encoded)
+    assert payload['messages'][0]['content'] == db.text
 
 
 @pytest_asyncio.fixture
@@ -353,7 +392,6 @@ async def test_read_tool_is_resized_exactly_and_never_summarized(database):
         ('a', 'read'),
         {'kind': 'read', 'name': 'read_tool_result'},
         raw_page,
-        v2.estimate_text(raw_page),
         record={'id': 'read-snapshot'},
     )
     with patch.object(

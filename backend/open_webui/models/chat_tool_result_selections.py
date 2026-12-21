@@ -6,16 +6,15 @@ replayed; no transaction spans candidate generation or provider transport.
 
 from __future__ import annotations
 
+import asyncio
 import copy
 
 from open_webui.internal.db import Base, get_async_db_context
 from open_webui.utils.context_store_rules import (
     _chain_ids,
-    effective_selections,
-    latest_valid_accounting,
     pending_selection_transition,
     prepare_selection_transition,
-    resolved_selection,
+    resolve_selections,
 )
 from open_webui.models.chat_context_checkpoints import read_snapshot_in_session
 from open_webui.models.chat_tool_results import (
@@ -151,19 +150,21 @@ class ChatToolResultSelectionsTable:
         except (IntegrityError, OperationalError):
             return False
 
-    async def list_selections(self, chat_id, model_id, branch_id):
+    async def resolve_selections(self, chat_id, model_id, branch_id, *, snapshot=None):
+        # Status already has a server snapshot for checkpoint validation.
+        # Transport reads independently and still revalidates under lock at prepare.
         async with get_async_db_context() as db:
-            snapshot = await _snapshot(db, chat_id)
+            if snapshot is None:
+                snapshot = await _snapshot(db, chat_id)
             rows, contexts, _ = await _records(db, snapshot, chat_id, model_id, branch_id)
-            effective = effective_selections(
-                snapshot,
-                chat_id,
-                model_id,
-                branch_id,
-                [row_dict(row) for row in rows],
-                contexts,
-            )
-            return [resolved_selection(*item) for item in effective.values()]
+            if not rows:
+                return [], None
+            selections = [row_dict(row) for row in rows]
+        return await asyncio.to_thread(resolve_selections, snapshot, chat_id, model_id, branch_id, selections, contexts)
+
+    async def list_selections(self, chat_id, model_id, branch_id):
+        rows, _ = await self.resolve_selections(chat_id, model_id, branch_id)
+        return rows
 
     async def prepare_selections(
         self, chat_id, model_id, *, branch_id, choices, batch_reports, validate=None, expected_sources=()
@@ -210,18 +211,8 @@ class ChatToolResultSelectionsTable:
             return None
 
     async def latest_accounting(self, chat_id, model_id, branch_id):
-        async with get_async_db_context() as db:
-            snapshot = await _snapshot(db, chat_id)
-            rows, contexts, _ = await _records(db, snapshot, chat_id, model_id, branch_id)
-            effective = effective_selections(
-                snapshot,
-                chat_id,
-                model_id,
-                branch_id,
-                [row_dict(row) for row in rows],
-                contexts,
-            )
-            return latest_valid_accounting(snapshot, effective, chat_id, model_id, branch_id)
+        _, accounting = await self.resolve_selections(chat_id, model_id, branch_id)
+        return accounting
 
 
 ChatToolResultSelections = ChatToolResultSelectionsTable()

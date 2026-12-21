@@ -218,6 +218,86 @@ async def test_stream_acl_reads_only_metadata_and_the_latest_share_mode(
 
 
 @pytest.mark.asyncio
+async def test_navigation_reads_chat_body_only_for_active_task_authors(acl_database):
+    from fastapi import HTTPException, status
+    from sqlalchemy import Select, event
+    from open_webui.models.chats import Chat, ChatMessage, Chats
+
+    engine, sessions = acl_database
+    owner = SimpleNamespace(id='owner', role='user')
+    other = SimpleNamespace(id='other', role='user')
+    messages = {
+        'reply': {'user_id': other.id, 'meta': {'task_id': 'their-task'}},
+        'answer': {'user_id': owner.id, 'meta': {'run_id': 'mine'}},
+    }
+    async with sessions.begin() as db:
+        db.add(
+            Chat(
+                id='chat-1',
+                user_id=owner.id,
+                title='Chat',
+                created_at=1,
+                updated_at=1,
+                chat={},
+            )
+        )
+        for mid, message in messages.items():
+            db.add(ChatMessage(id=f'chat-1-{mid}', chat_id='chat-1', role='assistant', created_at=1, **message))
+    body_reads = []
+
+    @event.listens_for(engine.sync_engine, 'before_execute')
+    def record_body_reads(conn, clause, *args):
+        if isinstance(clause, Select) and any(
+            col.shares_lineage(ChatMessage.output) for col in clause.selected_columns
+        ):
+            body_reads.append(str(clause))
+
+    request = SimpleNamespace(headers={}, app=SimpleNamespace(state=SimpleNamespace(redis=None)))
+    list_tasks = AsyncMock(return_value=[])
+    execution = AsyncMock(return_value={'user_id': owner.id, 'task_id': 'recovering'})
+    tags = AsyncMock(return_value=['tag'])
+    view = SimpleNamespace(get=AsyncMock(return_value={}), upsert=AsyncMock(return_value=True))
+    ns = dict(
+        Chats=Chats,
+        ChatMessages=SimpleNamespace(get_unconfirmed_agent_execution=execution),
+        is_saved_chat_id=lambda _: True,
+        get_temporary_chat_session_id=lambda _: None,
+        list_run_ids_by_item_id=list_tasks,
+        log=logging.getLogger(__name__),
+        Tags=SimpleNamespace(get_tags_by_resource=tags),
+        ChatViewStates=view,
+        HTTPException=HTTPException,
+        status=status,
+        ERROR_MESSAGES=SimpleNamespace(NOT_FOUND='not found'),
+    )
+    load_functions('routers/chats.py', {'get_chat_view', 'update_chat_view', 'get_chat_tags_by_id'}, ns)
+    load_functions('main.py', {'list_tasks_by_chat_id_endpoint', 'list_chat_runs'}, ns)
+    form = SimpleNamespace(state=Mock(model_dump=Mock(return_value={})))
+    async with sessions() as db:
+        for endpoint, args, code in [
+            ('get_chat_view', (), 404),
+            ('update_chat_view', (form,), 404),
+            ('get_chat_tags_by_id', (), 401),
+        ]:
+            with pytest.raises(HTTPException) as error:
+                await ns[endpoint]('chat-1', other, *args, db=db)
+            assert error.value.status_code == code
+        assert await ns['get_chat_view']('chat-1', owner, db) == {'state': {}}
+        assert await ns['update_chat_view']('chat-1', owner, form, db)
+        assert await ns['get_chat_tags_by_id']('chat-1', owner, db) == ['tag']
+        tags.assert_awaited_once_with('chat', 'chat-1', db=db)
+    tasks = ns['list_chat_runs']
+    assert await tasks(request, 'chat-1', other) == {'run_ids': []}
+    execution.assert_not_awaited()
+    assert await tasks(request, 'chat-1', owner) == {'run_ids': ['recovering']}
+    assert not body_reads, len(body_reads)
+
+    list_tasks.return_value = ['mine', 'their-task']
+    assert await tasks(request, 'chat-1', owner) == {'run_ids': ['mine', 'recovering']}
+    assert len(body_reads) == 1
+
+
+@pytest.mark.asyncio
 async def test_stream_recipient_rechecks_folder_group_and_admin_access(runtime, acl_database, monkeypatch):
     from sqlalchemy import delete, update
     from open_webui.models import chats

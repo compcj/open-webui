@@ -51,19 +51,37 @@ def output_text(item: dict) -> str:
     )
 
 
-def source_text(message: dict, output_id: str) -> str | None:
-    for index, item in enumerate(message.get('output') or []):
-        if (
-            isinstance(item, dict)
-            and (item.get('id') or f'output-{index}') == output_id
-            and item.get('type') in ('function_call_output', 'open_webui:code_interpreter')
-        ):
-            return output_text(item)
+def index_sources(message: dict) -> dict[str, tuple[dict, str] | None]:
+    """Group unique tool results by ID, giving the output list precedence over sidecars."""
     sidecars = message.get('tool_results') or (message.get('meta') or {}).get('tool_results') or []
-    for item in sidecars:
-        if isinstance(item, dict) and item.get('id') == output_id and isinstance(item.get('text'), str):
-            return item['text']
-    return None
+    sources = {}
+    for is_output, items in ((False, sidecars), (True, message.get('output') or [])):
+        seen = set()
+        for index, item in enumerate(items):
+            if not isinstance(item, dict):
+                continue
+            key = item.get('id') or (f'output-{index}' if is_output else None)
+            if not isinstance(key, str):
+                continue
+            if key in seen:
+                sources[key] = None
+                continue
+            seen.add(key)
+            if is_output:
+                text = (
+                    output_text(item)
+                    if item.get('type') in ('function_call_output', 'open_webui:code_interpreter')
+                    else None
+                )
+            else:
+                text = item.get('text')
+            sources[key] = (item, text) if isinstance(text, str) else None
+    return sources
+
+
+def source_text(message: dict, output_id: str) -> str | None:
+    source = index_sources(message).get(output_id)
+    return source[1] if source else None
 
 
 def batch_id(call_ids: list[str]) -> str:
