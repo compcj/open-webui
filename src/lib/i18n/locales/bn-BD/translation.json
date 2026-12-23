@@ -2790,6 +2790,7 @@
 	"Off": "বন্ধ",
 	"Offline Agent": "",
 	"Okay, Let's Go!": "ঠিক আছে, চলুন যাই!",
+	"Older messages could not be summarized. This request used shortened excerpts. Original history is preserved.": "",
 	"Oldest first": "পুরোনোগুলো আগে",
 	"Ollama": "Ollama",
 	"Ollama API settings updated": "Ollama API সেটিংসমূহ আপডেট হয়েছে",

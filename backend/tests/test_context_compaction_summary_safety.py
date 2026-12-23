@@ -380,9 +380,10 @@ async def test_final_guard_context_error_shrinks_and_exhaustion_is_bounded(summa
             '',
             v2.CompactionSettings(max_retries=2),
         )
-    assert len(fragments) == 3
-    assert len(fragments[0]) > len(fragments[1]) > len(fragments[2])
-    assert fragments[0].startswith(fragments[1]) and fragments[1].startswith(fragments[2])
+    # Each explicit overflow sends a smaller fragment, so these do not use up max_retries.
+    assert len(fragments) == 1 + v2.MAX_OVERFLOW_REDUCTIONS
+    for larger, smaller in zip(fragments, fragments[1:]):
+        assert len(larger) > len(smaller) and larger.startswith(smaller)
 
 
 @pytest.mark.asyncio
@@ -427,7 +428,8 @@ async def test_output_validation_uses_cap_lowered_by_final_guard(summary_runtime
         final = await apply_context_compaction(summary_req, None, form_data, {}, 'summary')
         cap = final['options']['num_predict']
         outputs.append(cap)
-        return {'choices': [{'message': {'content': 's' * (cap + 1)}}]}
+        # Twice the cap is tolerated: providers enforce it in their own, often smaller, token count.
+        return {'choices': [{'message': {'content': 's' * (cap * 2 + 1)}}]}
 
     summary_runtime.generate_chat_completion = send
     with pytest.raises(v2.CompactionFailure, match='output allowance'):

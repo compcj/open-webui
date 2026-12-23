@@ -2770,6 +2770,7 @@
 	"Off": "オフ",
 	"Offline Agent": "",
 	"Okay, Let's Go!": "OK、始めましょう！",
+	"Older messages could not be summarized. This request used shortened excerpts. Original history is preserved.": "",
 	"Oldest first": "古い順",
 	"Ollama": "Ollama",
 	"Ollama API settings updated": "Ollama API 設定が更新されました",

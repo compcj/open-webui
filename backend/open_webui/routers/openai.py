@@ -1819,7 +1819,9 @@ async def generate_chat_completion(
     # (Chat Completions doesn't support images in tool content).
     if not is_native and not is_responses and 'messages' in payload:
         from open_webui.utils.content_blocks import cache_fields, has_cache_fields
+        from open_webui.utils.openai_compatibility import fold_v2_context
 
+        payload = fold_v2_context(payload, getattr(request.state, 'context_compaction', None))
         for message in payload['messages']:
             # Responses reasoning items mean nothing to a Chat Completions provider.
             message.pop('reasoning_items', None)

@@ -102,6 +102,13 @@ describe('inline compaction status', () => {
 			'上下文压缩失败，原始历史已保留。'
 		);
 	});
+	it('says when a request was sent with shortened excerpts', () => {
+		const html = renderStatus([
+			{ action: 'context_compaction', done: true, error: true, shortened: true }
+		]);
+		expect(html).toContain('无法为较早的消息生成摘要，本次请求使用了缩短的摘录。原始历史已保留。');
+		expect(html).not.toContain('上下文压缩失败');
+	});
 	it('keeps compaction visible when model tool status updates are disabled', () => {
 		const html = renderStatus(
 			[

@@ -2824,6 +2824,7 @@
 	"Off": "Isključeno",
 	"Offline Agent": "",
 	"Okay, Let's Go!": "U redu, idemo!",
+	"Older messages could not be summarized. This request used shortened excerpts. Original history is preserved.": "",
 	"Oldest first": "Najstarije prvo",
 	"Ollama": "Ollama",
 	"Ollama API settings updated": "Postavke Ollama API-ja ažurirane",

@@ -2379,7 +2379,7 @@ class ChatTable:
                 chain = branch_messages(snapshot['messages_map'], message_id) if snapshot else []
                 if (
                     not chain
-                    or [ref.get('id') for ref in accounting['source_refs']] != [message['id'] for message in chain]
+                    or accounting['source_refs'][-1].get('id') != message_id
                     or not tool_accounting_refs_match(accounting['source_refs'], snapshot['messages_map'])
                 ):
                     return False

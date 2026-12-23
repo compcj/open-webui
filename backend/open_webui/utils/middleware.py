@@ -8293,7 +8293,13 @@ async def streaming_chat_response_handler(response, ctx):
                                             image_urls.append(part.get('image_url', ''))
                                     message['content'] = ''.join(text_parts)
 
-                            if current_usage and tool_messages:
+                            if (
+                                current_usage
+                                and tool_messages
+                                and getattr(getattr(request, 'state', None), 'context_compaction', {}).get('mode')
+                                == 'legacy'
+                            ):
+                                # Only legacy round compaction reads this, and strips it before sending.
                                 tool_messages[0]['usage'] = current_usage
 
                             user_prompt = get_last_user_message_item(

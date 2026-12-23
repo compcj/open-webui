@@ -274,6 +274,74 @@ async def test_resumed_batch_accounts_for_prior_frozen_members_omitted_from_choi
 
 
 @pytest.mark.asyncio
+async def test_parallel_results_store_their_batch_report_once(database):
+    db = database
+    outputs = [{**db.raw['a']['output'][0], 'id': f'o{i}', 'call_id': f'call{i}'} for i in range(4)]
+    await edit(db, 'a', output=outputs)
+    members = [{**descriptor(db), 'output_id': f'o{i}', 'call_id': f'call{i}'} for i in range(4)]
+    await db.selections.register_pending('chat', 'model', members, branch_id='a')
+    batch = report(db, method='original', processed=1000)
+    batch['results'] = [{**batch['results'][0], 'output_id': f'o{i}'} for i in range(4)]
+    choices = [{**choice(db), 'descriptor': member} for member in members]
+    options = dict(branch_id='leaf', choices=choices, batch_reports=[batch])
+    first = await db.selections.prepare_selections('chat', 'model', **options)
+    assert len(first) == 4 and sum(row['batch_report'] is not None for row in first) == 1
+    stats = await db.selections.latest_accounting('chat', 'model', 'leaf')
+    assert len(stats['last_tool_batch']['results']) == 4
+    # Rows without the report still belong to the same decision, and a repeat changes nothing.
+    assert len({(row['decision_id'], row['recorded_at']) for row in first}) == 1
+    again = await db.selections.prepare_selections('chat', 'model', **options)
+    assert [row['id'] for row in again] == [row['id'] for row in first]
+    assert await db.selections.latest_accounting('chat', 'model', 'leaf') == stats
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize('evidence', ['intact', 'missing', 'mismatched'])
+async def test_editing_the_report_holder_does_not_relabel_a_sibling(database, evidence):
+    db = database
+    outputs = [{**db.raw['a']['output'][0], 'id': f'o{i}', 'call_id': f'c{i}'} for i in range(3)]
+    members = [{**descriptor(db), 'output_id': f'o{i}', 'call_id': f'c{i}'} for i in range(3)]
+    choices = [{**choice(db), 'descriptor': member} for member in members]
+
+    async def admit(offset, label, limit):
+        await edit(db, 'a', output=outputs[offset : offset + 2])
+        pending = members[2:] if offset else members[:2]
+        assert await db.selections.register_pending('chat', 'model', pending, branch_id='a')
+        batch = report(db, decision=label, method='original', processed=1000)
+        batch['results'] = [
+            {**batch['results'][0], 'output_id': f'o{i}', 'operation_id': f'{label}-{i}', 'result_limit': limit}
+            for i in range(offset, offset + 2)
+        ]
+        return await db.selections.prepare_selections(
+            'chat', 'model', branch_id='a', choices=choices[offset : offset + 2], batch_reports=[batch]
+        )
+
+    holder, sibling = await admit(0, 'winner', 5000)
+    assert holder['batch_report'] and sibling['batch_report'] is None
+    if evidence != 'intact':
+        async with db.sessions() as session:
+            stored = await session.get(db.selection_model.ChatToolResultSelection, holder['id'])
+            envelope = copy.deepcopy(stored.batch_report)
+            envelope['source_refs'][1]['source_fingerprint'] = 'another source'
+            stored.batch_report = None if evidence == 'missing' else envelope
+            await session.commit()
+
+    surviving, fresh = await admit(1, 'later', 1000)
+    assert surviving == sibling
+    stats = await db.selections.latest_accounting('chat', 'model', 'leaf')
+    batch = stats['last_tool_batch']
+    first, second = batch['results']
+    assert first['selection_id'] == sibling['id'] and first['processed_tokens'] == sibling['processed_tokens']
+    assert second['selection_id'] == fresh['id'] and second['operation_id'] == 'later-2'
+    if evidence == 'intact':
+        assert batch['complete'] is True
+        assert (first['operation_id'], first['result_limit']) == ('winner-1', 5000)
+    else:
+        assert batch['complete'] is False
+        assert 'operation_id' not in first and 'result_limit' not in first
+
+
+@pytest.mark.asyncio
 async def test_same_call_and_batch_ids_on_later_reply_have_independent_selections(database):
     db = database
     first = await db.selections.prepare_selections(
@@ -427,8 +495,10 @@ async def test_shared_mixed_batch_reports_effective_raw_fallback_without_rewriti
     db = database
     context = await candidate(db, branch='a')
     await db.selections.register_pending('chat', 'model', [descriptor(db)], branch_id='a')
+    private = report(db)
+    private['results'][0]['operation_id'] = 'private-op'
     first = await db.selections.prepare_selections(
-        'chat', 'model', branch_id='a', choices=[choice(db, context)], batch_reports=[report(db)]
+        'chat', 'model', branch_id='a', choices=[choice(db, context)], batch_reports=[private]
     )
     frozen = copy.deepcopy(first[0])
     extra = {**db.raw['a']['output'][0], 'id': 'second', 'call_id': 'second-call'}
@@ -460,8 +530,10 @@ async def test_shared_mixed_batch_reports_effective_raw_fallback_without_rewriti
     assert selected[0]['method'] == 'original' and selected[0]['text'] == db.text
     statistics = await db.selections.latest_accounting('chat', 'model', 'leaf')
     assert statistics is not None
+    assert statistics['last_tool_batch']['complete'] is False
     result = statistics['last_tool_batch']['results'][0]
     assert result['context_id'] is None and result['method'] == 'original'
+    assert 'operation_id' not in result
     assert result['processed_tokens'] == result['allocated_tokens'] == estimate_text(db.text)
     assert statistics['last_tool_batch']['processed_tokens'] == estimate_text(db.text) + 1000
     shared['enabled'] = False

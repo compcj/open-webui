@@ -222,6 +222,7 @@ async def test_compact_import_receipt_and_schema_reach_actual_provider_wire_with
     await ns['dispatch_followup']()
     continuation = copy.deepcopy(ns['generate_chat_completion'].await_args.args[1])
     continuation['model'] = 'connection.native-test'
+    continuation['max_tokens'] = 4096  # The V2 resend lowers it; an unchanged request is not sent again.
     request, router, captured = sender
     router['get_openai_connection'] = AsyncMock(
         return_value=(

@@ -2491,7 +2491,8 @@
 
 	const handleContextCompactionStatus = (status, messageId: string) => {
 		if (status?.action !== 'context_compaction') return;
-		if (status.done && !status.error) {
+		// A shortened request still gets its reply, so keep the normal progress display.
+		if (status.done && (!status.error || status.shortened)) {
 			clearContextCompaction(messageId);
 		} else {
 			$contextCompactions = {

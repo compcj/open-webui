@@ -2824,6 +2824,7 @@
 	"Off": "Desactivat",
 	"Offline Agent": "",
 	"Okay, Let's Go!": "D'acord, som-hi!",
+	"Older messages could not be summarized. This request used shortened excerpts. Original history is preserved.": "",
 	"Oldest first": "Més antigues primer",
 	"Ollama": "Ollama",
 	"Ollama API settings updated": "La configuració de l'API d'Ollama s'ha actualitzat",

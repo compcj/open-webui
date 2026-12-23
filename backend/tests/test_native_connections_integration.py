@@ -474,3 +474,33 @@ async def test_native_chat_error_status_retry_and_cleanup(sender, status, conten
     assert result.headers['retry-after'] == '2'
     assert json.loads(result.body) == error
     ns['cleanup_response'].assert_awaited_once_with(response, None)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize('config', [{}, {'api_type': 'responses'}])
+async def test_only_server_chat_completions_use_the_strict_wire_form(sender, config):
+    from open_webui.utils import context_compaction_v2 as v2
+
+    request, ns, captured = sender
+    reminder = {'role': 'system', 'content': 'Context budget reminder: 10 tokens left'}
+    ns['convert_to_responses_payload'] = lambda payload: {'input': payload['messages']}
+    ns['get_openai_connection'] = AsyncMock(return_value=('https://gateway.example.test/v1', 'synthetic', config))
+    request.state.context_compaction = {'mode': 'v2', 'reminder_message': reminder}
+    call = {'id': 'c', 'type': 'function', 'function': {'name': 'read', 'arguments': '{}'}}
+    messages = [
+        {'role': 'system', 'content': 'S'},
+        v2.history_message('H'),
+        {'role': 'user', 'content': 'ask'},
+        {'role': 'assistant', 'content': '', 'tool_calls': [call]},
+        {'role': 'tool', 'tool_call_id': 'c', 'content': 'r'},
+        reminder,
+    ]
+    form = {'model': 'connection.native-test', 'messages': messages}
+    with pytest.raises(CapturedSend):
+        await ns['generate_chat_completion'](request, form, SimpleNamespace(role='admin'))
+    body = json.loads(captured['send']['data'])
+    if config:
+        assert body['input'] == messages
+    else:
+        assert [m['role'] for m in body['messages']] == ['system', 'user', 'assistant', 'tool']
+        assert body['messages'][-1]['content'].endswith(reminder['content'])

@@ -2757,6 +2757,7 @@
 	"Off": "ปิด",
 	"Offline Agent": "",
 	"Okay, Let's Go!": "ตกลง ไปกันเลย!",
+	"Older messages could not be summarized. This request used shortened excerpts. Original history is preserved.": "",
 	"Oldest first": "เก่าที่สุดก่อน",
 	"Ollama": "Ollama",
 	"Ollama API settings updated": "อัปเดตการตั้งค่า Ollama API แล้ว",

@@ -2790,6 +2790,7 @@
 	"Off": "Napuo",
 	"Offline Agent": "",
 	"Okay, Let's Go!": "Okay, lakaw na!",
+	"Older messages could not be summarized. This request used shortened excerpts. Original history is preserved.": "",
 	"Oldest first": "Unahon ang pinakadaan",
 	"Ollama": "Ollama",
 	"Ollama API settings updated": "Na-update ang mga setting sa Ollama API",

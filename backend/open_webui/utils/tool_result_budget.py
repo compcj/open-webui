@@ -11,6 +11,7 @@ import asyncio
 import copy
 import json
 import logging
+import math
 import re
 from dataclasses import dataclass, field
 from functools import cached_property
@@ -72,14 +73,40 @@ def _prefix(text: str, tokens: int) -> str:
         return ''
     if v2.estimate_text(text) <= tokens:
         return text
-    low, high, best = 0, len(text), 0
-    while low <= high:
-        middle = (low + high) // 2
-        if v2.estimate_text(text[:middle]) <= tokens:
-            best, low = middle, middle + 1
+    low, high = 0, len(text)
+    # Search outward from the likely cut. Bisecting the full text would encode a
+    # multi-megabyte result many times to keep a small part of it.
+    encoder, size = v2.token_encoder(), tokens
+    if encoder:
+        window = text[: tokens * 8]
+        ids = encoder.encode(window, disallowed_special=())[:tokens]
+        size = len(encoder.decode(ids)) if hasattr(encoder, 'decode') else size
+    step = 1
+    while high - low > 1:
+        size = min(max(size, low + 1), high - 1)
+        if v2.estimate_text(text[:size]) <= tokens:
+            low, size = size, size + step if high == len(text) else (size + high) // 2
         else:
-            high = middle - 1
-    return text[:best]
+            high, size = size, size - step if low == 0 else (low + size) // 2
+        step *= 2
+    return text[:low]
+
+
+_OMITTED = '\n[... omitted ...]\n'
+MIN_RESULT_TOKENS = 128
+
+
+def both_ends(text: str, tokens: int, gap: str = _OMITTED) -> str:
+    """Shorten text in the middle. People ask before or after what they paste."""
+    if v2.estimate_text(text) <= tokens:
+        return text
+    half = (tokens - v2.estimate_text(gap) - 2) // 2
+    if half < 8:
+        return _prefix(text, tokens)
+    size = half * 4
+    while v2.estimate_text(text[-size:]) > half:
+        size = size * 3 // 4
+    return f'{_prefix(text, half)}{gap}{text[-size:]}'
 
 
 def _label(name):
@@ -91,7 +118,26 @@ def projection_header(result_id: str, name: str, method: str) -> str:
     return f'[{label} of {_label(name)}; incomplete. Original: read_tool_result(result_id="{result_id}") or View original.]\n'
 
 
-def excerpt_result(text: str, budget: int, result_id: str, name: str, task: str = '') -> str:
+_STATUS = re.compile(r'error|exception|failed|failure|exit.?code|status|success|错误|失败|成功|状态', re.I)
+
+
+def rank_passages(text: str, task: str) -> tuple[list[str], list[int], list[str]]:
+    """Split text into passages ordered by status words, task terms, edges and position."""
+    # Bounded paragraph-sized pieces preserve mid-line JSON errors and long pages.
+    pieces = [match.group(0) for match in re.finditer(r'[^\n]{1,1200}\n?|\n', text)]
+    # Every passage is checked against every term, so a pasted document is bounded too.
+    words = re.findall(r'[\w/.-]{3,}', task.lower())
+    terms = sorted({*words[:500], *words[-500:]})
+
+    def rank(index):
+        part = pieces[index].lower()
+        edge = index == 0 or index == len(pieces) - 1
+        return (-int(bool(_STATUS.search(part))), -sum(term in part for term in terms), -int(edge), index)
+
+    return pieces, sorted(range(len(pieces)), key=rank), terms
+
+
+def excerpt_result(text: str, budget: int, result_id: str, name: str, task: str = '', *, ranking=None) -> str:
     """Keep exact ranked passages; the framing explicitly disclaims completeness."""
     header = projection_header(result_id, name, 'excerpt')
     header_tokens = v2.estimate_text(header)
@@ -103,28 +149,37 @@ def excerpt_result(text: str, budget: int, result_id: str, name: str, task: str 
     remaining = max(0, budget - header_tokens - 4)
     if not remaining:
         return header
-    # Bounded paragraph-sized pieces preserve mid-line JSON errors and long pages.
-    pieces = [match.group(0) for match in re.finditer(r'[^\n]{1,1200}\n?|\n', text)]
-    terms = set(re.findall(r'[\w/.-]{3,}', task.lower()))
-    status_pattern = re.compile(r'error|exception|failed|failure|exit.?code|status|success|错误|失败|成功|状态', re.I)
+    pieces, order, terms = ranking or rank_passages(text, task)
+    # A tokenizer match always ends between a newline and '[', so the tokens of
+    # separately counted segments add up. The byte fallback rounds; measure it whole.
+    additive = v2.token_encoder() is not None
 
-    def rank(index):
-        part = pieces[index].lower()
-        status = bool(status_pattern.search(part))
-        relevant = sum(term in part for term in terms)
-        edge = index == 0 or index == len(pieces) - 1
-        return (-int(status), -relevant, -int(edge), index)
+    def cost(index, piece, first, last):
+        return v2.estimate_text((header if index == first else _OMITTED[1:]) + piece + ('' if index == last else '\n'))
 
-    chosen = []
+    def measure(index, piece):
+        if not additive or not chosen:
+            return v2.estimate_text(header + _OMITTED.join(v for _, v in sorted([*chosen.items(), (index, piece)])))
+        first, last = min(index, edges[0]), max(index, edges[1])
+        changed = {
+            edge for edge in edges if (edge == edges[0]) != (edge == first) or (edge == edges[1]) != (edge == last)
+        }
+        return (
+            used
+            + cost(index, piece, first, last)
+            + sum(cost(edge, chosen[edge], first, last) - cost(edge, chosen[edge], *edges) for edge in changed)
+        )
+
+    chosen, used, edges = {}, 0, ()
     # A per-passage allowance prevents one giant paragraph consuming every edge.
     allowance = max(1, remaining // 3)
-    for index in sorted(range(len(pieces)), key=rank):
+    for index in order:
         piece = pieces[index]
         passage_limit = min(allowance, remaining)
         if v2.estimate_text(piece) > passage_limit:
-            focus = status_pattern.search(piece)
+            focus = _STATUS.search(piece)
             if not focus and terms:
-                focus = re.search('|'.join(re.escape(term) for term in sorted(terms)), piece, re.I)
+                focus = re.search('|'.join(re.escape(term) for term in terms), piece, re.I)
             if focus:
                 # Keep the scored evidence itself when its chunk needs trimming,
                 # including errors deep inside minified JSON or unbroken text.
@@ -132,13 +187,14 @@ def excerpt_result(text: str, budget: int, result_id: str, name: str, task: str 
         piece = _prefix(piece, passage_limit)
         if not piece:
             continue
-        proposed = header + '\n[... omitted ...]\n'.join(value for _, value in sorted([*chosen, (index, piece)]))
-        if v2.estimate_text(proposed) <= budget:
-            chosen.append((index, piece))
-            remaining = budget - v2.estimate_text(proposed) - 8
+        total = measure(index, piece)
+        if total <= budget:
+            edges = (min(index, *edges), max(index, *edges)) if edges else (index, index)
+            chosen[index], used = piece, total
+            remaining = budget - used - 8
         if remaining <= 0:
             break
-    result = header + '\n[... omitted ...]\n'.join(value for _, value in sorted(chosen))
+    result = header + _OMITTED.join(value for _, value in sorted(chosen.items()))
     return result if v2.estimate_text(result) <= budget else header
 
 
@@ -175,6 +231,7 @@ class ToolEntry:
     context_id: str | None = None
     reused_projection: bool = False
     reduction_reasons: list[str] = field(default_factory=list)
+    ranking: tuple | None = None
 
     @cached_property
     def tokens(self) -> int:
@@ -184,6 +241,14 @@ class ToolEntry:
 
 from open_webui.utils.context_scope import request_context_store
 from open_webui.utils.context_store_errors import ContextStoreError
+
+
+class _AllocationFailure(v2.CompactionFailure):
+    """Keep diagnostics until we know whether another image projection succeeds."""
+
+    def __init__(self, error, entry, remaining, batch_remaining):
+        super().__init__(str(error))
+        self.entry, self.remaining, self.batch_remaining = entry, remaining, batch_remaining
 
 
 class ToolBudgetPlan:
@@ -261,9 +326,14 @@ class ToolBudgetPlan:
         }
 
     def replace(self, payload, values: dict[tuple, str]):
-        result = copy.deepcopy(payload)
-        for message in result.get('messages', []):
-            original_key = v2.message_key(message)
+        # Unchanged messages stay shared: these plans never edit a payload in place.
+        result = {**payload, 'messages': list(payload.get('messages', []))}
+        for index, source in enumerate(result['messages']):
+            refs = source.get('_tool_result_refs') or []
+            if not any(_identity(ref, source) in values for ref in refs):
+                self._check_spans(source, refs)
+                continue
+            message = result['messages'][index] = copy.deepcopy(source)
             slots = list(_text_slots(message))
             changes = {i: [] for i in range(len(slots))}
             for ref in message.get('_tool_result_refs') or []:
@@ -278,13 +348,8 @@ class ToolBudgetPlan:
                 if type(ref.get('start')) is int and type(ref.get('end')) is int:
                     # Adapters bind exact source spans, so identical stdout in
                     # code or other tool results cannot be replaced by mistake.
-                    start, end = ref['start'], ref['end']
-                    if slots and slots[0][0][slots[0][1]][start:end] == current:
-                        found = (0, start, end)
-                    else:
-                        raise HTTPException(
-                            409, 'A tool result changed after injection; reload and retry before compacting'
-                        )
+                    self._check_spans(message, [ref])
+                    found = (0, ref['start'], ref['end'])
                 else:
                     # Compatibility for trusted callers created before span
                     # annotations. Claim one non-overlapping occurrence per ref.
@@ -317,8 +382,19 @@ class ToolBudgetPlan:
                     parent[attr] = parent[attr][:start] + text + parent[attr][end:]
                 changed = changed or parent[attr] != original
             if changed:
-                message.setdefault('_context_original_key', original_key)
+                message.setdefault('_context_original_key', v2.message_key(source))
         return result
+
+    def _check_spans(self, message, refs):
+        """Fail closed when annotated tool text no longer sits at its recorded position."""
+        slot = next(_text_slots(message), None)
+        for ref in refs:
+            if type(ref.get('start')) is not int or type(ref.get('end')) is not int:
+                continue
+            entry = self.entries.get(_identity(ref, message))
+            current = ref.get('_rendered', entry.text if entry else ref.get('text', ''))
+            if slot is None or slot[0][slot[1]][ref['start'] : ref['end']] != current:
+                raise HTTPException(409, 'A tool result changed after injection; reload and retry before compacting')
 
     def live_entries(self, payload):
         keys = {
@@ -335,11 +411,11 @@ class ToolBudgetPlan:
                 batches.setdefault(self.batch_key(entry), []).append(entry)
         return batches
 
-    async def load(self, payload):
+    async def load(self, payload, *, snapshot=None):
         if not self.entries:
             self.loaded = True
             return payload
-        return await self.load_cached_only(payload)
+        return await self.load_cached_only(payload, snapshot=snapshot)
 
     async def load_cached_only(self, payload, *, snapshot=None):
         """Status also needs the last batch when a checkpoint covered every tool."""
@@ -379,6 +455,13 @@ class ToolBudgetPlan:
             if row['state'] == 'prepared' and (row['message_id'], row['batch_id']) == key
         )
 
+    def spare_tokens(self, payload, desired):
+        """How much of the reservation new results can give up and still be useful."""
+        pending = [e for e in self.live_entries(payload) if e.state == 'pending']
+        # Below this, a reduced result is little more than its reference to the original.
+        least = sum(min(e.tokens, self.single, MIN_RESULT_TOKENS) for e in pending)
+        return max(0, desired - max(desired // 2, least))
+
     def planning_payload(self, payload):
         """Measure capped new text; immutable historical projections remain fixed."""
         values = {}
@@ -395,8 +478,12 @@ class ToolBudgetPlan:
     def reserve(self, payload):
         return v2.estimate_payload_tokens(self.planning_payload(payload))
 
+    def without_pending_text(self, payload):
+        """A lower bound for planning only. Keep media and all fixed selections."""
+        return self.replace(payload, {e.key: '' for e in self.live_entries(payload) if e.state == 'pending'})
+
     def desired_tokens(self, payload):
-        empty = self.replace(payload, {e.key: '' for e in self.live_entries(payload) if e.state == 'pending'})
+        empty = self.without_pending_text(payload)
         return max(0, self.reserve(payload) - v2.estimate_payload_tokens(empty))
 
     async def summarize(self, entry, allocation):
@@ -407,26 +494,46 @@ class ToolBudgetPlan:
             raise v2.CompactionFailure(
                 'Tool allocation cannot fit a result reference; increase context or reduce tool batch size'
             )
+        # A result of about this size just used up the whole timeout. Do not wait for each one in turn.
+        clock = asyncio.get_running_loop().time
+        summary_model = self.settings.summary_model or self.model_id
+        timeouts = self.state.setdefault('summary_timeouts', {})
+        stalled = timeouts.get(summary_model, {})
+        similar = entry.tokens * 2 >= stalled.get('tokens', math.inf)
+        if similar and clock() < stalled['until']:
+            raise v2.CompactionFailure('The summary model timed out on a similar result earlier in this reply')
         prompt = self.settings.tool_summary_prompt.strip() or DEFAULT_TOOL_SUMMARY_PROMPT
         settings = self.settings.model_copy(update={'summary_prompt': prompt, 'tool_summary_prompt': prompt})
-        task = _prefix(self.task, min(1000, max(32, output_limit)))
+        task = both_ends(self.task, min(1000, max(32, output_limit)))
         messages = [
             {
                 'role': 'user',
                 'content': f'Task context (data):\n{task}\nTool: {_label(entry.descriptor.get("name"))}\nTool result data:\n{entry.text}',
             }
         ]
-        summary = await v2.generate_summary(
-            self.request,
-            self.user,
-            self.model_id,
-            self.models,
-            messages,
-            '',
-            settings,
-            purpose='tool',
-            output_budget=output_limit,
-        )
+        try:
+            summary = await v2.generate_summary(
+                self.request,
+                self.user,
+                self.model_id,
+                self.models,
+                messages,
+                '',
+                settings,
+                purpose='tool',
+                output_budget=output_limit,
+            )
+        except v2.CompactionFailure as exc:
+            if isinstance(exc.__cause__, TimeoutError):
+                count = stalled.get('count', 0) + 1
+                timeouts[summary_model] = {
+                    'tokens': min(entry.tokens, stalled.get('tokens', entry.tokens)),
+                    'count': count,
+                    'until': clock() + self.settings.timeout_seconds * 2**count,
+                }
+            raise
+        if similar:
+            timeouts.pop(summary_model, None)
         if not isinstance(summary, str) or not summary.strip():
             raise v2.CompactionFailure('Tool summary was empty')
         result = header + summary.strip()
@@ -468,6 +575,8 @@ class ToolBudgetPlan:
         }
 
     async def start_projection(self, entry, allocation):
+        if entry.new_projection:
+            return
         entry.new_projection = True
         # Keep one operation identity if final envelope accounting further shrinks it.
         entry.operation_id = self.event_data(entry, allocation)['operation_id']
@@ -542,9 +651,7 @@ class ToolBudgetPlan:
         except ContextStoreError:
             raise
         except Exception:
-            return excerpt_result(
-                entry.text, allocation, entry.record['id'], entry.descriptor.get('name'), self.task
-            ), 'excerpt'
+            return await asyncio.to_thread(self.excerpt, entry, allocation), 'excerpt'
 
     async def cache_projection(self, entry, text, method, allocation):
         """Return the canonical cache winner before using any generated text."""
@@ -587,9 +694,19 @@ class ToolBudgetPlan:
                 context_store=self.context_store,
             )
             return json.dumps(page, ensure_ascii=False, separators=(',', ':')), 'read'
+        return await asyncio.to_thread(self.excerpt, entry, allowance), 'excerpt'
+
+    def excerpt(self, entry, allowance):
+        if entry.ranking is None:
+            entry.ranking = rank_passages(entry.text, self.task)
         return excerpt_result(
-            entry.text, allowance, entry.record['id'], entry.descriptor.get('name'), self.task
-        ), 'excerpt'
+            entry.text,
+            allowance,
+            entry.record['id'],
+            entry.descriptor.get('name'),
+            self.task,
+            ranking=entry.ranking,
+        )
 
     async def fit_final_payload(self, payload, values, pending):
         result = self.replace(payload, values)
@@ -625,7 +742,6 @@ class ToolBudgetPlan:
                 entry.reduction_reasons.append('final_payload_fit')
                 if method == 'excerpt' and not entry.new_projection:
                     await self.start_projection(entry, allocation)
-                text, method = await self.cache_projection(entry, text, method, allocation)
                 values[entry.key] = text
                 entry.rendered, entry.method, entry.allocation = text, method, allocation
                 result = self.replace(payload, values)
@@ -635,10 +751,28 @@ class ToolBudgetPlan:
             )
         return result
 
-    async def finish(self, payload, *, on_fitted=None):
+    async def finish(self, payload, *, on_fitted=None, reply_ids=None, validate_candidate=None):
         try:
-            return await self._finish(payload, on_fitted=on_fitted)
+            return await self._finish(
+                payload, on_fitted=on_fitted, reply_ids=reply_ids, validate_candidate=validate_candidate
+            )
         except (Exception, asyncio.CancelledError) as exc:
+            if isinstance(exc, _AllocationFailure):
+                entry = exc.entry
+                log.warning(
+                    'V2 tool result preparation failed: input_budget=%d input_remaining_before_allocation=%d '
+                    'result_limit=%d batch_limit=%d batch_remaining_before_allocation=%d '
+                    'original_tokens=%d allocated_tokens=%d reduction_reasons=%s operation_id=%s',
+                    self.budget.input_budget,
+                    exc.remaining,
+                    self.single,
+                    self.batch,
+                    exc.batch_remaining,
+                    entry.tokens,
+                    entry.allocation,
+                    ','.join(entry.reduction_reasons),
+                    entry.operation_id,
+                )
             for entry in self.entries.values():
                 if entry.new_projection and entry.key[0] == self.metadata.get('message_id'):
                     await v2.emit_event(
@@ -657,14 +791,10 @@ class ToolBudgetPlan:
                     )
             raise
 
-    async def _finish(self, payload, *, on_fitted=None):
-        if not self.loaded:
-            payload = await self.load(payload)
-        entries = self.live_entries(payload)
-        pending = [e for e in entries if e.state == 'pending']
+    async def _project(self, payload, pending, batches):
+        """Allocate and fit candidates. Only raw snapshots needed for references may be saved here."""
         values = {}
         remaining_entries = list(pending)
-        batches = self.batches(payload, pending_only=True)
         while remaining_entries:
             empty = self.replace(payload, {**values, **{e.key: '' for e in remaining_entries}})
             remaining = max(0, self.budget.input_budget - v2.estimate_payload_tokens(empty))
@@ -709,36 +839,77 @@ class ToolBudgetPlan:
                 entry.reduction_reasons.append('batch_limit')
             if remaining < sum(desired):
                 entry.reduction_reasons.append('input_space')
-            await self.save_original(entry)
+            if not entry.record:
+                await self.save_original(entry)
             entry.allocation = allocation
             try:
                 text, method = await self.render(entry, allocation)
-            except v2.CompactionFailure:
-                # Log the rejected allocation once. Final-fit probes can legitimately miss.
-                log.warning(
-                    'V2 tool result preparation failed: input_budget=%d input_remaining_before_allocation=%d '
-                    'result_limit=%d batch_limit=%d batch_remaining_before_allocation=%d '
-                    'original_tokens=%d allocated_tokens=%d reduction_reasons=%s operation_id=%s',
-                    self.budget.input_budget,
-                    remaining,
-                    self.single,
-                    self.batch,
-                    available[key],
-                    entry.tokens,
-                    allocation,
-                    ','.join(entry.reduction_reasons),
-                    entry.operation_id,
-                )
-                raise
-            text, method = await self.cache_projection(entry, text, method, allocation)
+            except v2.CompactionFailure as exc:
+                raise _AllocationFailure(exc, entry, remaining, available[key]) from exc
             values[entry.key] = text
             entry.rendered, entry.method = text, method
             remaining_entries.remove(entry)
-        result = await self.fit_final_payload(payload, values, pending)
+        return await self.fit_final_payload(payload, values, pending)
+
+    async def _finish(self, payload, *, on_fitted, reply_ids, validate_candidate):
+        if not self.loaded:
+            payload = await self.load(payload)
+        entries = self.live_entries(payload)
+        pending = [e for e in entries if e.state == 'pending']
+        batches = self.batches(payload, pending_only=True)
+        while True:
+            try:
+                result = await self._project(payload, pending, batches)
+                break
+            except v2.CompactionFailure:
+                if not pending or not reply_ids:
+                    raise
+                from open_webui.utils.context_compaction_excerpt import fit_tool_images
+
+                # The image and empty slots fit, but a real reference or exact page did
+                # not. Each retry removes at least one image, never any selected text.
+                smaller = await asyncio.to_thread(
+                    fit_tool_images,
+                    payload,
+                    set(range(len(payload['messages']))),
+                    reply_ids,
+                    self,
+                    self.budget.input_budget,
+                    failed_fit=True,
+                )
+                if smaller is payload:
+                    raise
+                payload = smaller
+                for entry in pending:
+                    entry.reduction_reasons.clear()
+
+        if validate_candidate:
+            validate_candidate(result)
+        # Publish only the fitted projections. A concurrent cache winner can
+        # change the wire cost, even when its text fits the same allocation.
+        winners = {}
+        for entry in pending:
+            if entry.rendered != entry.text:
+                text, method = await self.cache_projection(entry, entry.rendered, entry.method, entry.allocation)
+                if text != entry.rendered:
+                    winners[entry.key] = text
+                entry.rendered, entry.method = text, method
+        if winners:
+            result = self.replace(result, winners)
+            if v2.estimate_payload_tokens(result) > self.budget.input_budget:
+                raise HTTPException(
+                    409, 'A competing tool projection exceeds this request budget; retry with saved history'
+                )
+            if validate_candidate:
+                validate_candidate(result)
         # Only a fully fitted request can justify the new history checkpoint.
         # Its version/source check must succeed before any tool selection is adopted.
         if on_fitted is not None:
             await on_fitted(v2.estimate_payload_tokens(result))
+        return await self._admit(result, entries, batches, validate_candidate)
+
+    async def _admit(self, result, entries, batches, validate_candidate):
+        """Freeze the winning versions and accounting together after source and budget validation."""
         reports = []
         for key, batch in batches.items():
             previous = {
@@ -820,6 +991,8 @@ class ToolBudgetPlan:
                 candidate = self.replace(result, {(r['message_id'], r['output_id']): r['text'] for r in rows})
                 if v2.estimate_payload_tokens(candidate) > self.budget.input_budget:
                     return False
+                if validate_candidate:
+                    validate_candidate(candidate)
                 # Concurrent winners may be longer than our candidate. Recheck
                 # the batch allowance too before freezing any fresh member.
                 grouped = {}

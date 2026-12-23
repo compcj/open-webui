@@ -2926,6 +2926,7 @@
 	"Off": "أغلاق",
 	"Offline Agent": "",
 	"Okay, Let's Go!": "حسنا دعنا نذهب!",
+	"Older messages could not be summarized. This request used shortened excerpts. Original history is preserved.": "",
 	"Oldest first": "الأقدم أولًا",
 	"Ollama": "Ollama",
 	"Ollama API settings updated": "تم تحديث إعدادات واجهة Ollama API",

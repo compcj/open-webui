@@ -311,7 +311,11 @@ class EngineTests(IsolatedCase):
         )
         with patch.object(m, 'generate_summary', AsyncMock(side_effect=m.CompactionFailure('empty'))):
             with self.assertRaises(Exception) as error:
-                asyncio.run(m.prepare_v2_request(request, object(), payload, {}, 'model', {'model': {}}, force=True))
+                asyncio.run(
+                    m.prepare_v2_request(
+                        request, object(), payload, {}, 'model', {'model': {}}, force=True, admit_tools=False
+                    )
+                )
         self.assertEqual(error.exception.status_code, 400)
 
     def test_failure_log_preserves_summary_reason_and_redacts_provider_exception(self):
@@ -354,7 +358,9 @@ class EngineTests(IsolatedCase):
             with self.assertLogs(m.log, level='WARNING') as logs:
                 with self.assertRaises(Exception) as error:
                     asyncio.run(
-                        m.prepare_v2_request(request, object(), payload, {}, 'model', {'model': {}}, force=True)
+                        m.prepare_v2_request(
+                            request, object(), payload, {}, 'model', {'model': {}}, force=True, admit_tools=False
+                        )
                     )
         diagnostic = '\n'.join(logs.output)
         self.assertIn('failure=ValueError', diagnostic)
@@ -901,7 +907,7 @@ class ActiveBudgetRetentionTests(IsolatedCase):
         ]
         initial = __import__('copy').deepcopy(payload)
         models = {'model': {'info': {'meta': {'context_window': 2000}}}}
-        summary = AsyncMock(return_value='summary ' * 800)
+        summary = AsyncMock(return_value='summary ' * 1200)
         with patch.object(m, 'generate_summary', summary):
             result = asyncio.run(m.prepare_v2_request(request, None, payload, {}, 'model', models))
         self.assertGreater(summary.await_count, 1)

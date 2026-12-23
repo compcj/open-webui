@@ -189,7 +189,7 @@ async def test_direct_send_normalizes_gemini_tools_before_budgeting(monkeypatch,
     model = {'id': model_id, 'openai': {'id': provider_id}} if provider_id else {'id': model_id}
     model['info'] = {'meta': {'tool_schema_compatibility': compatibility}}
     result = await namespace['generate_direct_chat_completion'](
-        SimpleNamespace(), body, SimpleNamespace(), {model_id: model}
+        SimpleNamespace(state=SimpleNamespace()), body, SimpleNamespace(), {model_id: model}
     )
 
     assert result == {'ok': True}

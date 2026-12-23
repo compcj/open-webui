@@ -2767,6 +2767,7 @@
 	"Off": "关闭",
 	"Offline Agent": "离线 Agent",
 	"Okay, Let's Go!": "确认，开始使用！",
+	"Older messages could not be summarized. This request used shortened excerpts. Original history is preserved.": "无法为较早的消息生成摘要，本次请求使用了缩短的摘录。原始历史已保留。",
 	"Oldest first": "最早优先",
 	"Ollama": "Ollama",
 	"Ollama API settings updated": "Ollama 接口设置已更新",

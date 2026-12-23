@@ -117,3 +117,53 @@ def project_private_tool_context(payload: dict, private_context: list[dict]) -> 
     # Preserve the existing single-leading-system contract and cache blocks.
     # Frozen source text yields the same prefix on every continuation.
     return {**payload, 'messages': merge_system_messages(projected)}
+
+
+def _join_content(first, second):
+    """Join two message contents. Existing blocks keep their own annotations."""
+    if isinstance(first, str) and isinstance(second, str):
+        return f'{first}\n\n{second}'
+    head = [{'type': 'text', 'text': first}] if isinstance(first, str) else first
+    tail = [{'type': 'text', 'text': f'\n\n{second}'}] if isinstance(second, str) else second
+    return [*head, *tail]
+
+
+def fold_v2_context(payload: dict, state: dict | None) -> dict:
+    """Give strict chat templates one leading system message and alternating roles.
+
+    V2 adds a summary (user) next to a request and a trailing reminder (system). Some
+    templates reject those, and a rejected chat never reaches the size that compacts it.
+    Only these two messages change, and only in the Chat Completions wire copy.
+    """
+    if not isinstance(state, dict) or state.get('mode') != 'v2':
+        return payload
+    from open_webui.utils.context_compaction_v2 import HISTORY_START, wire_message
+
+    messages = list(payload.get('messages') or [])
+    reminder = state.get('reminder_message')
+    if len(messages) > 1 and reminder and wire_message(messages[-1]) == reminder:
+        messages.pop()
+        text, last = f'[System reminder]\n{reminder["content"]}', messages[-1]
+        # A user turn after a tool result reads as a new question. Reasoning templates then drop
+        # the running reply's reasoning, which also changes the cached prefix from its start.
+        if last.get('role') in {'user', 'tool'} and isinstance(last.get('content'), (str, list)):
+            messages[-1] = {**last, 'content': _join_content(last['content'], text)}
+        else:
+            messages.append({'role': 'user', 'content': text})
+    folded, joinable = [], False
+    for message in messages:
+        content = message.get('content')
+        user = message.get('role') == 'user' and isinstance(content, (str, list))
+        history = user and isinstance(content, str) and content.startswith(HISTORY_START)
+        previous = folded[-1] if folded else {}
+        if (
+            user
+            and (history or joinable)
+            and previous.get('role') == 'user'
+            and isinstance(previous.get('content'), (str, list))
+        ):
+            folded[-1] = {**previous, 'content': _join_content(previous['content'], content)}
+        else:
+            folded.append(message)
+        joinable = history
+    return {**payload, 'messages': folded}

@@ -352,7 +352,8 @@ See [opening files in chat](../docs/TERMINAL_FILES.md#opening-files-in-chat).
   Temporary events stay in the scoped cache and page state; they never create SQL message rows or
   restore the full temporary conversation after a page reload.
 - Count final input, tools and multimodal allowances with an explicit source. Calibrate only matched
-  single-call input usage, never cumulative billing totals. For ordinary V2 requests, take the first
+  single-call input usage for the same reply, model and prompt. Keep failed summary backoff per model.
+  Never use cumulative billing totals. For ordinary V2 requests, take the first
   positive output limit from the final payload, then its `options`, then inherited model parameters.
   Within each source, check `max_completion_tokens`, `max_tokens`, `max_output_tokens`, then
   `num_predict`. This ordering matches Responses conversion. Subtract the reserve (zero if unset)
@@ -362,13 +363,28 @@ See [opening files in chat](../docs/TERMINAL_FILES.md#opening-files-in-chat).
   and the stable prefix. Continuations replace the previous request-local reminder, never persist it
   in raw history. Responses conversion must keep late system messages in `input`, not overwrite
   leading `instructions`. Omit optional reminders when they exceed the input budget or would
-  displace an assistant prefill (`continue_final_message`).
+  displace an assistant prefill (`continue_final_message`). `fold_v2_context` gives only the V2 Chat
+  Completions wire copy (server and browser-direct) one leading system message and joined user turns for strict
+  templates. After a tool result, append the reminder to that result's wire copy. A new user turn there would
+  make reasoning templates drop the running reply's reasoning.
 - Preserve latest real user input, runtime instructions, incomplete calls and call/result pairing.
   Compact complete groups, never truncate raw messages. Persist completed continuation outputs
   before checkpoint validation, and prevent replay from restoring already covered tool output.
+  Place a summary where its covered messages were (`place_history`), identically on every rebuild. Quote and
+  bind the live request when its own work is summarized. Protected messages do not use up the recent-history
+  target, which is at most half of the room below T. Keep the newest turn above that target when
+  it fits `recent_tokens` and T, an unread group up to B, and a prefill up to B whatever `recent_tokens` is.
+  With `continue_final_message`, skip checkpoints covering the final assistant message. Preserve that
+  message intact or fail before dispatch.
+  Do not widen the target for anything the model has already read.
+- `source_refs` version 2 leaves citations, files and embeds out of replies that have output, because later
+  tools add to them. Preserve each ref's original version when extending a handoff and validating it.
+  `tool_accounting_refs` stores one ref with a digest
+  of all ancestors; keep accepting the older full list and reject any mixture.
 - V2 checkpoints are separate from legacy summaries and validate source fingerprints plus version
   in one short transaction; no DB session may span model generation. Isolate model/branch state,
   reject stale writes, preserve original history and remove checkpoints with deleted chats.
+  Derive the expected version from the same list as the candidates, including all sibling branches.
 - V2 tool budgeting uses `utils/tool_result_budget.py`, exact provenance in `tool_result_sources.py`,
   snapshots/candidates in `tool_result_store.py`/`models/chat_tool_results.py`, and adopted versions in
   `models/chat_tool_result_selections.py`. Only native/approved/injected/code execution paths register
@@ -401,7 +417,8 @@ See [opening files in chat](../docs/TERMINAL_FILES.md#opening-files-in-chat).
   original/exact/reused versions still appear in full batch accounting. End progress on failure/cancel
   with its original operation identity. Preserve source-reply notices and deduplicate both status stores.
   Persist reports atomically with adopted versions; verify effective selection/context IDs, source reply
-  and fingerprints. Preserve winning operation metadata during overlapping commits. Replay must not
+  and fingerprints. Preserve winning operation metadata during overlapping commits, even if the original
+  report holder was edited out. Mark missing or unverified operation details as partial. Replay must not
   refresh timestamps. Status is read-only and uses the same resolver as transport; legacy/partial reports
   must not claim completeness. Compatibility message metadata still survives later assistant/browser
   single/bulk writes. Report C, B and T separately: remaining_tokens is distance to T, and
@@ -414,12 +431,37 @@ See [opening files in chat](../docs/TERMINAL_FILES.md#opening-files-in-chat).
   and previous handoff. Tool summaries additionally cap `O` at their allocation minus reference overhead.
   Send an explicit provider output cap and require full input <= `Es-O`, including after provider
   parameters are applied. Keep this non-recursive and detach mutable summary request state.
-  Explicit context overflow rebuilds at the same source cursor with half the variable fragment budget,
-  retains that smaller budget for later chunks, and uses existing timeout/retry limits. Advance the
-  cursor only after success; reject fixed/media content that cannot fit. Never truncate raw history.
-- On timeout/empty/no-reduction/oversized summaries, continue unchanged only when the request fits
-  its input budget; otherwise return an actionable error. Retry explicit provider overflow once
-  only before content is delivered; never re-execute tools. Cancellation preserves valid history.
+  Explicit context overflow rebuilds at the same source cursor with half the variable fragment budget and
+  retains that smaller budget for later chunks and summaries of the reply. At most `MAX_OVERFLOW_REDUCTIONS`
+  halvings per fragment, separate from `max_retries`; the timeout covers everything. Halve the output allowance
+  as well when it is larger than the source fragment. Never accept a summary cut off at its output cap: retry
+  with up to `4R` output and a lower stated target, and return to `R` if the model refuses that cap before it
+  answered with one that large. A `SummaryBudgetError` from the local guard shrinks the fragment but is
+  never learned. Tolerate up to `2*O` for history, never for tool summaries. Advance the cursor only after
+  success; reject fixed/media content that cannot fit. Never truncate raw history.
+- On timeout/empty/no-reduction/oversized summaries, continue unchanged only when the request fits its input
+  budget, or when pending tool results can absorb the excess with half of their reservation. Otherwise use
+  `history_excerpt` for this request only, and return an actionable error if that does not fit either.
+  Excerpted text is quoted as one-line data. After a refusal, compact or shorten anything at least as large
+  before sending it, but never reject it locally. A forced resend, with a summary or excerpts, aims for the
+  window `stated_limit` reads from the error, or half of the refused size, and adds no reminder. History
+  returns only up to a stated or accepted size; the newest turn and excerpts may also use a quarter of the
+  refused size. For the rest of the reply `limit_output` caps the reply limit and new summaries get at most a
+  quarter of that target, before any `4R` widening. Fill the reply limit back up only for a window stated with
+  its count, and never around media. After a `STATED_PROMPT_LIMIT`, `counted_output` is 0 and the reply limit
+  stays. A request with media guides only its own resend. Failures below B must not suppress the first attempt
+  above it.
+- Resend a provider request at most twice (`MAX_RESENDS`) after an explicit overflow, only before content is
+  delivered; a nested router dispatch shares its outer send's allowance. The second resend needs a prompt that
+  was not refused in this send, and a first one at least a lower reply limit; otherwise `RequestUnchanged`
+  returns the provider's own error. Parse limits only from known phrasings in the error object itself, never
+  from error codes or echoed instructions. A gateway rate limit takes precedence. Once a prepared send
+  is accepted or its stream shows output or hosted activity, end retry eligibility. Keep each deferred
+  stream bound to its own send. `fit_tool_images` measures full candidates, shrinking pending text before
+  omitting tool images for one request. Count the notes and real references before adopting a selection.
+  Summaries read the originals. Never drop user images or change stored output.
+  Never re-execute tools. A lost checkpoint race restarts once from the winner only if the source refs still
+  match. Cancellation preserves valid history.
 - See [feature guide](../docs/context-compaction.md) and [isolated tests/migrations](../docs/DEVELOPMENT.md#context-compaction-verification).
 
 ## Verification

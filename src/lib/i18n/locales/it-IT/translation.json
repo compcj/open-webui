@@ -2824,6 +2824,7 @@
 	"Off": "Disattivato",
 	"Offline Agent": "",
 	"Okay, Let's Go!": "Ok, andiamo!",
+	"Older messages could not be summarized. This request used shortened excerpts. Original history is preserved.": "",
 	"Oldest first": "Meno recenti prima",
 	"Ollama": "Ollama",
 	"Ollama API settings updated": "Impostazioni API Ollama aggiornate",

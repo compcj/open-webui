@@ -130,12 +130,14 @@ async def generate_direct_chat_completion(
         record_gemini_tool_compatibility,
         resolve_tool_schema_compatibility,
     )
+    from open_webui.utils.openai_compatibility import fold_v2_context
 
     # Browser-direct requests use only their descriptor's explicit metadata.
     compatibility = await resolve_tool_schema_compatibility(models.get(form_data['model']))
     form_data = normalize_gemini_tool_schemas(form_data, compatibility=compatibility)
     record_gemini_tool_compatibility(metadata, compatibility, form_data['model'])
     form_data = await apply_context_compaction(request, user, form_data, metadata, form_data['model'])
+    form_data = fold_v2_context(form_data, getattr(request.state, 'context_compaction', None))
 
     user_id = metadata.get('user_id')
     session_id = metadata.get('session_id')
@@ -206,7 +208,8 @@ async def generate_direct_chat_completion(
             return StreamingResponse(event_generator(), media_type='text/event-stream', background=background)
         else:
             EVENT_QUEUES.pop(channel, None)
-            raise Exception(str(res))
+            # Keep the browser's structured error available to the V2 retry classifier.
+            raise Exception(res)
     else:
         res = await event_caller(
             {

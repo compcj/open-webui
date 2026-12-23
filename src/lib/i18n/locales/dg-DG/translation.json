@@ -2790,6 +2790,7 @@
 	"Off": "Off",
 	"Offline Agent": "",
 	"Okay, Let's Go!": "So Okay, Let's Go!",
+	"Older messages could not be summarized. This request used shortened excerpts. Original history is preserved.": "",
 	"Oldest first": "Oldest first",
 	"Ollama": "Ollama",
 	"Ollama API settings updated": "Ollama API settings updated. Very done",

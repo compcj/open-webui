@@ -2858,6 +2858,7 @@
 	"Off": "Vypnuto",
 	"Offline Agent": "",
 	"Okay, Let's Go!": "Dobře, jdeme na to!",
+	"Older messages could not be summarized. This request used shortened excerpts. Original history is preserved.": "",
 	"Oldest first": "Od nejstarších",
 	"Ollama": "Ollama",
 	"Ollama API settings updated": "Nastavení Ollama API byla aktualizována",

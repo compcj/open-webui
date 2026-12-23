@@ -2790,6 +2790,7 @@
 	"Off": "Ανενεργό",
 	"Offline Agent": "",
 	"Okay, Let's Go!": "Εντάξει, Πάμε!",
+	"Older messages could not be summarized. This request used shortened excerpts. Original history is preserved.": "",
 	"Oldest first": "Πρώτα τα παλαιότερα",
 	"Ollama": "Ollama",
 	"Ollama API settings updated": "Οι ρυθμίσεις API Ollama ενημερώθηκαν",

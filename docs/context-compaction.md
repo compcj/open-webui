@@ -73,15 +73,25 @@ defaults when persistent configuration is enabled; editing `.env` does not repla
 
 长度及输出上限必须为正整数。比例范围为 1–100（提醒可为 0），触发比例不得超过有效窗口比例；
 近期原文预算可为 0，但必须小于全局有效窗口。超时为 1–600 秒，重试为 0–5 次。
-近期原文预算是软目标：较小模型窗口、输出额度、固定指令／工具定义和实际摘要长度，均可能减少可选的近期保留原文；
-最新用户输入和未完成工具组始终受保护。配置合法不代表每次请求都可压缩到预算内。
+近期原文预算是软目标：实际目标为 `min(近期原文预算, (T − 固定内容) / 2)`，固定内容包括指令、工具定义、
+受保护消息和摘要。这样较小的窗口在两次压缩之间也留有空间，不会每轮都压缩。实际摘要较长时还会进一步减少保留原文。
+最新一轮对话或工具组单独就超过该目标时，只要不超过近期原文预算并且能放进 `T`，仍保留原文，
+因为摘要不能代替“翻译上一条回答”所指的内容。模型尚未读过的结果可以用到 `B`；
+待续写的回答同样可以用到 `B`，并且不受近期原文预算限制。
+最新用户输入和未完成工具组始终受保护，不占用这个目标。配置合法不代表每次请求都可压缩到预算内。
 
 Lengths and output limits must be positive integers. Effective/trigger percentages are 1–100
 (reminder distance may be zero), and trigger cannot exceed the effective percentage. The recent
 budget may be zero but must be smaller than the default effective window. Timeout is 1–600 seconds;
-retries are 0–5. Recent raw tokens is a soft target: smaller model windows, output limits, fixed
-instructions/tools and the actual generated summary can reduce optional retained history. The current
-user input and unfinished tool groups remain protected and must still fit with instructions and summary.
+retries are 0–5. Recent raw tokens is a soft target. The effective target is
+`min(recent tokens, (T − fixed content) / 2)`, where fixed content covers instructions, tool definitions,
+protected messages and the summary. Small windows therefore keep room between two compactions
+instead of compacting every round. A long summary can reduce retained history further. If the newest turn
+or tool group alone is larger than this target, it still stays when it fits the recent token budget and
+`T`, because a summary cannot replace the text that "translate your last answer" refers to. A result the
+model has not read may use the room up to `B`. So may an answer to continue, which the recent token budget
+does not limit either. The current user
+input and unfinished tool groups stay protected, do not use up this target, and must still fit.
 
 V2 默认提示词保留目标、约束、决定、已完成工作、失败、待办及必要文件／工具引用。
 自定义摘要提示词与原版独立，历史由后端附加为资料，不需要原版模板变量。
@@ -105,10 +115,16 @@ reservations stay unchanged; see Summary request budgets below.
 也不覆盖原有系统提示。
 
 提醒中的剩余 tokens 会变化，将它放在尾部可以保持前面的系统提示和历史前缀稳定，减少提醒造成的缓存失配。
+部分模型的聊天模板只接受开头的一条 `system` 消息和交替的角色。使用 Chat Completions（包括浏览器直连）时，V2 只在发送副本中
+把提醒改为带 `[System reminder]` 标记的文本，附在最后一条工具结果或用户消息之后，并合并相邻的 V2 摘要与用户消息。
+工具结果之后不新增用户消息，否则推理模型的模板会丢弃本次回复已有的思考内容，前缀缓存也会失效。
+保存的消息和原始工具结果不变；off、原版、Responses 和原生协议不变。
 这不保证供应商缓存命中；实际压缩替换历史、改变工具定义或系统提示等仍会影响前缀复用。
 参见 [OpenAI 前缀缓存说明](https://developers.openai.com/api/docs/guides/prompt-caching)。
 提醒计入最终输入占用；若添加后会超过输入预算，或请求使用 `continue_final_message` 续写最后一条助手消息，
 则跳过这条可选提醒，以保留预算和续写语义。
+续写时，V2 保留最后一条助手消息的原文，跳过已将其纳入摘要的旧检查点。
+压缩较早的历史后仍放不下时，请求会在发送前停止。可降低输出上限或选用上下文窗口更大的模型。
 
 Budget reminders are temporary `system` messages appended after the existing conversation and tool
 results. They preserve message order and never separate a tool call from its result. A tool
@@ -116,11 +132,21 @@ continuation removes the previous reminder and appends an updated one; reminders
 raw chat history. Responses API conversion keeps the reminder at the end of `input`, leaving the
 original top-level `instructions` intact.
 
+Some chat templates accept only one leading `system` message and alternating roles. For Chat Completions,
+including browser-direct connections, V2 sends the reminder as text marked `[System reminder]` at the end of
+the last tool result or user message, and joins its summary with an adjacent user message. It never adds a
+user turn after a tool result, because templates of reasoning models then drop the reply's earlier reasoning
+and the cached prefix is lost. Only the wire copy changes: saved messages and original tool results stay the
+same, and so do off, legacy, Responses and native protocols.
+
 Keeping changing token counts at the end preserves the earlier instruction/history prefix and
 reduces avoidable cache misses. Cache hits still depend on the provider; compaction and changes to
 tool definitions or instructions can change that prefix. The reminder counts toward final input
 usage and is omitted if it would exceed the input budget or displace the final assistant message in
 a `continue_final_message` prefill request.
+For these requests, V2 keeps the original assistant message last and skips checkpoints that would
+replace it with a summary. If it still cannot fit after compacting earlier history, V2 stops before
+dispatch. Lower the output limit or choose a model with a larger context window.
 
 工具引用与预算提醒的生命周期不同：引用随对应工具结果保存，回放沿用首次生成的文本；预算提醒只属于本次请求。
 两者都计入最终模型输入。V2 对工具结果生成摘要或摘录时保留引用映射，原始结果读取仍返回原文；
@@ -143,6 +169,26 @@ and [verification steps](DEVELOPMENT.md#tool-citation-cache-verification).
    未设置正输出额度时为 0，依靠有效窗口余量。
 3. `T = min(floor(C × trigger_percent / 100), B)`。
 4. 占用达到 `T` 时尝试压缩；`T − 占用 < floor(C × reminder_percent / 100)` 时加入提醒。
+5. 同一条回复内，若供应商实际计数高于估算，或以超限为由拒绝过请求，后续轮次会相应降低 `T`，提前压缩。
+   不小于被拒大小的请求会先压缩或缩短再发送；无法缩短时仍照常发送，由供应商决定。
+   `B` 和 `C` 不变，因此学到的数值不会让本地拒绝任何请求；下一条回复重新从配置值开始。
+   被拒绝后，本条回复后续请求的输出上限也会降低，规划时最多占实际窗口的四分之一：供应商同时说明了窗口大小
+   和实际计数时，再把剩余空间补给输出，最多恢复到原设置；否则按重试目标估算。提示词无法缩短且窗口未知时，
+   输出上限会大幅降低（最低 256），因为此时只有一次重试机会。思考额度随输出上限调整。回答因此可能提前截断，可点击“继续生成”。
+   供应商的限制只针对提示词、不含输出时，输出上限不变。
+
+Within one reply, `T` moves down when the provider counted more input than the estimate or refused a
+request as too long, so later rounds compact earlier. A request as large as a refused one is compacted or
+shortened before it is sent. If that is impossible, it is still sent and the provider decides. `B` and `C`
+never change, so nothing learned can reject a request locally. The next reply starts from the configured
+values again. After a refusal, the rest of the reply also uses a lower reply limit, planned at no more than a
+quarter of the real window. If the provider stated both its window and the size it counted, the reply then gets
+the space that is left, up to the configured limit; otherwise the resend target is used as an estimate. When the
+prompt cannot get shorter and the window is unknown, the reply limit drops much further, to 256 at the lowest,
+because there is only one attempt. A thinking limit follows the reply limit. An answer can therefore stop early
+and need Continue. A provider limit that covers only the prompt leaves the reply limit unchanged. Requests with
+media or provider-hosted tools never lower `T`, because their size cannot be compared; their error only guides
+the resend and the reply limit.
 
 With defaults and no configured output allowance, `C = 262144`, `B = 249036`, `T = 235929`;
 the reminder distance is `26214` tokens. Compression targets complete recent groups within the
@@ -208,17 +254,32 @@ capacity/tool restriction:
 
 摘要在供应商参数应用后仍执行独立的发送前预算检查，同时保留防止递归压缩的内部保护。
 输入计数包含完整系统提示、上一段摘要、当前文本片段及多模态额度；成功后才推进原文游标。
-供应商明确报上下文超限时，当前可变片段额度减半，从同一位置重新组装请求，并让后续分块沿用收紧后的额度。
-次数和超时沿用 V2 重试设置；不会反复发送相同的超限请求，也不会重执行工具。
+供应商明确报上下文超限时，当前可变片段额度减半，从同一位置重新组装请求，并让后续分块及本条回复内后续的摘要沿用收紧后的额度。
+如果请求中大部分是预留的输出额度，输出额度也一并减半，因为有些供应商把它计入同一窗口。
+每个片段最多减半 6 次，不占用重试次数，超时仍然有效；不会反复发送相同的超限请求，也不会重执行工具。
+摘要在输出上限处被截断时不会采用，而是把输出额度放宽到 `4R`（仍受 `(Es − F) / 3` 约束）、要求更短的摘要后重试；
+模型不接受更大的额度时恢复原额度再试，这次拒绝不占用重试次数；模型已用同样大的额度回答过后，服务出错按普通错误重试。
+历史摘要的提示词会写明目标长度，工具摘要只在截断后重试时写明。供应商按自己的分词计数，因此历史摘要最多可超出 `O` 一倍，是否可用由最终请求校验决定；工具摘要仍严格遵守额度。
+供应商服务出错时先等待 1 秒再重试。
 固定指令、已有摘要或单个不可拆媒体块仍无法容纳时，提示调整模型／配置；取消立即停止，原始内容保持完整。
 
 A separate trusted final-send guard checks summary requests after provider parameters while retaining
 recursion protection. Counts include all instructions, previous handoff, source fragments and media
 allowances. The source cursor advances only after success. Explicit provider context overflow halves
 the current variable fragment allowance, rebuilds from the same cursor, and keeps that smaller limit
-for subsequent chunks. Existing V2 retry/timeout settings apply; tools are never executed again.
-If fixed instructions, prior handoff or an indivisible media block cannot fit, an actionable error
-asks for a model/configuration change. Cancellation stops immediately and preserves original data.
+for subsequent chunks and later summaries of the same reply. If most of the request is reserved output, the
+output allowance is halved too, because some providers count it against the same window. Each fragment can
+shrink up to six times without using up the configured retries; the timeout still applies and tools are
+never executed again. A summary cut off at its output cap is never used. The retry allows up to `4R` output
+tokens, still bounded by `(Es − F) / 3`, and asks for a shorter summary. If the model refuses the larger
+cap, the next request returns to the original one, and that refusal does not use up a retry. Once the model
+has answered with a cap that large, a later provider error is an ordinary one. The prompt of a history summary
+states the target length; a tool summary states it only when it is retried after a cut-off. Providers count
+with their own tokenizers, so a history summary may be up to twice `O` in our estimate; the final request
+check decides whether it helps. Tool summaries keep their strict allowance. Provider errors are retried
+after one second. If fixed instructions, prior handoff or an indivisible media block cannot fit, an
+actionable error asks for a model/configuration change. Cancellation stops immediately and preserves
+original data.
 
 ## 工具结果预算 / Tool result budgets
 
@@ -282,6 +343,7 @@ history + 30000 desired new tokens and B=95000, compact history first.
 工具摘要使用 V2 摘要模型、输出配置、超时及重试设置，并结合当前任务保留必要证据、错误、数值与引用。
 独立工具摘要提示词留空使用默认值；较小摘要模型按可容纳的块递进总结。
 超时、空摘要、超长或无有效缩减时回退为原文摘录，明确标记不完整并提供原始结果 ID。
+某个结果的摘要超时后，同一回复中大小相近的结果会暂时直接使用摘录，等待时间随连续超时加倍，成功一次后恢复。
 原生工具、批准恢复、非原生注入工具、代码执行及保存后的重放共用此预算路径；供应商发送重试不重新执行工具。
 候选摘要缓存按模型、分支、任务、策略和额度隔离；数据库事务不跨模型生成。
 `chat_tool_result_selection` 区分待处理和已采用版本，原文采用记录仅引用源输出，摘要引用不可变候选记录。
@@ -296,7 +358,9 @@ history + 30000 desired new tokens and B=95000, compact history first.
 
 Tool summaries use the V2 summary model, output settings, timeouts and retries with task-aware evidence
 instructions. Small summary models use progressive chunks. Empty, oversized, ineffective or failed
-summaries fall back to explicitly incomplete exact excerpts with source IDs inside the allowance.
+summaries fall back to explicitly incomplete exact excerpts with source IDs inside the allowance. After a
+summary times out, results of similar size in the same reply use excerpts for a while instead of waiting
+again. The pause doubles with each further timeout and ends with the first success.
 Native, approved, injected and code paths share this logic. Candidate caches are scoped by model,
 branch, task, policy and allowance; no database transaction spans generation.
 
@@ -347,6 +411,7 @@ The 10%/30% ratios are configurable project defaults.
 完整统计随采用版本保存，记录来源回复、采用版本、处理时间、当时上限、实际分配及缩减原因（单项上限、整批上限、
 剩余输入空间或最终请求校验）。刷新后验证模型、分支、源内容和有效采用版本，历史回放不更新时间；
 旧通知或分支混合版本无法还原完整批次时明确标记不完整，不以可见通知冒充完整统计。失败／取消以原操作身份结束进度。
+同批其他结果被编辑或移除后，仍有效的结果沿用原操作 ID 和当时的上限。无法核实原操作时，批次统计标为不完整。
 以前的有效压缩记录和“查看原始工具结果”按钮保留在原回复，不在当前回复重复显示；刷新、续调及批准恢复按
 操作身份合并进度和完成结果。旧聊天按输出／调用身份识别归属，无法确定身份的旧记录保留原位，不删除历史。
 面板不是默认常驻显示。模型的压缩用最大上下文长度设为 `100000`，采用默认 95%／90% 且未配置
@@ -367,6 +432,8 @@ originals, exact reads and cache reuse are silent but still counted. Batch stati
 limits, actual allocations and reasons (single cap, batch cap, remaining input or final request fit). Restore
 after model/branch/source/effective-version validation without refreshing historical timestamps. Partial
 legacy or mixed-branch records are labelled incomplete; notices alone never imply complete accounting.
+When another result in the batch is edited or removed, each surviving selection keeps its original
+operation ID and limits. If V2 cannot verify the original operation, it marks the report incomplete.
 Failed/cancelled operations end their original progress identity. Valid earlier notices and raw-view
 buttons stay on their original replies; refresh, continuation and approvals merge progress/completion
 by operation identity. Legacy output/call identity identifies misplaced records; unknown legacy
@@ -387,6 +454,10 @@ that accumulated usage, so it can exceed the model window without any individual
 ## 历史、并发与故障 / History, concurrency and failures
 
 V2 按完整轮次保留近期原文；较长工具循环可在完成的调用／结果组之间压缩，保护最新真实用户输入和未完成调用。
+摘要放在被压缩消息原来的位置：较早轮次的摘要在最前，当前轮次已完成工作的摘要在用户请求之后；其后没有内容时，请求放在最后。
+压缩当前轮次的工作时，摘要请求会引用正在执行的用户请求，并将摘要绑定到该请求的原文；编辑请求后摘要失效。
+新检查点按已完成的助手输出校验，后续工具追加的引用、文件和嵌入内容不会使其失效。
+沿用旧摘要并扩大覆盖范围时，各条来源引用保留原校验规则。旧版引用依赖的文件、来源或嵌入内容一旦改变，相关摘要仍会失效。
 不会截断原始消息。压缩后的摘要作为历史资料注入，不提升为系统指令。摘要模型容量较小时，按可容纳的块递进总结。
 文本可分片递进处理但不会遗漏原文；固定内容或不可拆媒体块无法容纳时按失败处理。
 
@@ -396,32 +467,91 @@ V2 按完整轮次保留近期原文；较长工具循环可在完成的调用�
 切回原版时只应用原版 `contextSummary`，切为关闭时两者都不应用。删除聊天同时清理 V2 检查点。
 
 V2 keeps complete turns and may compact completed tool groups within a long turn. The latest real
-user input and unfinished calls stay intact. Summaries are historical data, not elevated system
-instructions. Smaller summary models use progressive chunks without omitting source text; fixed
-content or indivisible media that cannot fit is reported as a failure rather than silently truncated. Independent checkpoints validate source
-fingerprints and versions when written, isolate models and branches, and preserve raw history.
+user input and unfinished calls stay intact. A summary takes the place of the messages it covers: earlier
+turns come first, and finished work of the running turn follows the request it serves. If nothing follows
+the summary, the request goes last. A summary of the running turn also quotes that request and is bound to
+its text, so editing the request invalidates it. New references to completed assistant output remain
+valid as later tools add citations, files or embeds. Extending an older summary preserves the validation
+rules of each existing reference. Changes to files, sources or embeds still invalidate summaries that
+depended on them. V2 treats summaries as historical data. Smaller summary models use progressive
+chunks without omitting source text. V2 reports a failure if fixed content or indivisible media
+cannot fit. Independent checkpoints validate source fingerprints and versions when written,
+isolate models and branches, and preserve raw history.
 Chat deletion also removes V2 checkpoints.
 
-- 摘要超时、空结果、没有有效缩减或无法满足最终预算时，原请求仍在 `B` 内则保留原历史继续并提示；
-  超出 `B` 则明确报错，需重试或调整模型、附件或配置。
-- 普通聊天发送明确超限时，只有响应内容尚未输出才强制压缩并重试发送一次，不重新执行工具。
-- 生成摘要的请求明确超限时，按上文缩小源片段重试，次数采用摘要重试配置，不递归触发聊天压缩。
+- 摘要超时、空结果、没有有效缩减或无法满足最终预算时，原请求仍在 `B` 内则保留原历史继续并提示。
+  同一条回复会等历史继续增长后再尝试，间隔随失败次数增加。供应商曾拒绝的大小和输入预算 `B` 分别检查。
+  即使在较低的供应商限制处尝试失败，首次超出 `B` 时仍会再次尝试。
+- 原请求超出 `B` 且无法生成摘要时，如果新工具结果至少能保留一半额度（每个不少于 128 tokens），则保留完整历史，只缩短新结果；
+  否则本次请求改用带“不完整”标记的较早消息摘录，优先保留用户请求和已有摘要，
+  状态中会说明。摘录不保存，也不用于 `/compact`；下次压缩仍从完整原文生成摘要。连摘录也放不下时才报错，
+  例如单条消息就超过窗口：此时不调用摘要模型，直接提示缩短消息、将长文本作为文件附加或换用更大窗口的模型；
+  若只是配置的输出上限占用过多，则提示降低 `max_tokens`。
+  必要时较早消息和新工具结果会同时缩短。
+- 新工具结果含图片时，V2 先尝试缩短尚未采用的结果文本以保留图片。
+  若图片与必要的原文引用或精确片段仍无法同时放入请求，V2 从最早的工具图片开始替换为一句说明，
+  重新核算完整请求后再固定版本。这只影响本次发送。原图仍保存，生成摘要时也读取原图，用户自己附加的图片不会被省略。
+- 普通聊天仅在供应商明确报告上下文超限且尚无输出时重试。限流错误（包括网关封装的 429）和回显的提示词不会触发压缩重发。
+  收到 Responses 输出项或托管工具活动后，即使尚无正文，也保留已收到的事件并停止重发，避免重复执行工具。
+  每次发送（每个工具轮次）最多重试两次。第一次须更改提示词或降低输出上限，第二次须使用本次发送中尚未被拒绝的提示词。
+  没有可改变的内容时不重复发送，直接返回供应商的原始错误。
+  重试目标是供应商错误信息中说明的窗口（留 5% 余量），未说明时为被拒绝大小的一半；
+  能放下时保留模型尚未看到的最新工具结果和待续写的回答。
+  其他原文只恢复到供应商说明的窗口或本条回复中已接受过的大小，因为实际窗口可能远小于被拒大小的一半；
+  唯一例外是最新一轮对话，预计整个请求不超过被拒大小的四分之一时也会保留；摘录同样先按这个大小生成。重试不附带提醒。
+  被拒绝后生成的摘要最多占重试目标的四分之一（被截断后重试时可放宽到四倍），避免按过大的配置窗口生成的摘要本身就放不下。
+- 生成摘要的请求明确超限时，按上文缩小源片段重试，不递归触发聊天压缩。
+- 同一聊天、模型的检查点版本随候选列表一起读取，包含其他分支的版本。
+  如果另一条回复先保存了检查点，旧计划不能覆盖它。原文仍匹配时，V2 可重新读取一次，使用当前分支上有效的检查点继续。
 - 取消或并发冲突不破坏原始历史与上一个有效检查点。
 - 手动压缩通过聊天输入区 `/compact`，按当前模式执行，仅聊天所有者可触发，生成过程中不可手动压缩。
 
 Timeouts, empty summaries, no effective reduction and an over-budget result are failures. A request
-that still fits `B` proceeds unchanged with a warning; otherwise an actionable error asks for a retry
-or configuration/input adjustment. Explicit provider context-limit errors may trigger one forced
-compaction/send retry only before any content is delivered, without repeating tools. Summary-request
-overflow instead shrinks source fragments under the configured summary retry count, without recursive
-chat compaction. Cancellation
-and conflicting writes preserve raw history and the last valid checkpoint. `/compact` follows the
-selected mode, requires chat ownership and is unavailable while a response is active.
+that still fits `B` proceeds unchanged with a warning, and the same reply waits for the history to grow
+before it tries again. V2 tracks the size the provider refused and the configured input budget `B`
+separately. Even if a summary failed at the lower provider limit, crossing `B` for the first time
+gets another attempt. If the request exceeds `B` and no summary can be made, the history stays whole
+when the new tool results can keep at least half of their allowance and 128 tokens each.
+Otherwise that request uses excerpts of the older messages,
+marked as incomplete, keeping user requests and the previous summary first. The status says so. Excerpts are
+never stored and `/compact` never uses them; the next compaction summarizes the full originals again. An
+error remains only when even excerpts do not fit. If one message alone is larger than the window, the summary
+model is not called, and the error suggests shortening it, attaching long text as a file, or using a model with
+a larger window. If only the configured output limit leaves too little room, it suggests lowering `max_tokens`.
+
+To keep images in new tool results, V2 first tries shortening the pending result text. If the images
+still leave too little room for a required reference or exact passage, V2 replaces tool images with
+short notes, oldest first, and checks the complete request again before fixing the selections. The
+notes apply only to this send. Summaries still read the saved originals. User attachments stay intact.
+
+Only an explicit context-limit error before output can trigger a resend. Rate limits, including
+gateway-wrapped 429 errors, and echoed prompts do not trigger compaction. A Responses output item or
+hosted tool activity ends retry eligibility even before text appears. V2 forwards the events already
+received so the caller can see the work without repeating it.
+
+Each provider send, including every tool round, allows up to two resends. The first needs a changed
+prompt or a lower reply limit. The second needs a prompt that the provider has yet to refuse during
+this send. When nothing can change, V2 returns the provider's original error.
+The resend aims for the window stated in the provider's error, less 5%, or for half of the refused size if it
+states none. It keeps the newest tool results, which the model has not seen, and an answer to continue when
+they fit. Other messages return only up to the stated window or a size the provider has accepted in this
+reply, because the real window can be far below half of the refused size. The newest turn is the one exception: it also stays when
+the whole request is expected to stay within a quarter of the refused size, which is also the first target for
+excerpts. The resend carries no reminder. A summary made after a refusal uses at most a quarter of that
+target (four times that only after it was cut off), so a summary sized for an overstated window does not itself overflow the real one. Summary-request
+overflow instead shrinks source fragments, without recursive chat compaction.
+
+V2 reads the checkpoint version together with the candidates for this chat and model across all
+branches. If another reply saves first, the older plan cannot supersede it. When the source still
+matches, V2 can reread the candidates once and continue from a valid checkpoint on the active branch.
+Cancellation and conflicting writes preserve raw history and the last valid checkpoint. `/compact` follows
+the selected mode, requires chat ownership and is unavailable while a response is active.
 
 诊断“压缩失败后继续生成，再断流”时，先查看后端 `V2 compaction failed` 日志中的 `reason`、
 `cause`、`summary_model` 和 `timeout_seconds`，再比较 `input_tokens` 与 `input_budget`。
 `tool_budget_pending=True` 表示还需完成工具结果预算校验，不能仅凭这条日志认定请求可以发送。
 `trigger_input_tokens` 包含新工具结果的预留量，可以与 `trigger_threshold` 对照；`forced` 标识强制压缩。
+`shortened=True` 表示本次请求已改用摘录继续。
 摘要超时的底层异常类型为 `TimeoutError`；空摘要、无有效缩减等原因由 `reason` 区分。
 超时原因中的 `stage` 可区分本地分块（`fragment_planning`）、调用摘要模型（`summary_call`）和校验返回结果（`response_validation`）。
 `fragment_input_tokens` 是当前分块在发送前的估算，尚未完成估算时为 `unknown`。模型调用包括最终发送校验，是否到达上游需对照上游日志。
@@ -437,7 +567,8 @@ summary model, timeout and input budget first. Pending tool budgeting still need
 transport. A later incomplete-transfer error alone does not establish context overflow. Internal
 summary timeouts report the local fragment planning, model call or response validation stage and the
 estimated fragment input when measured. The model call includes final dispatch checks. Compare
-`trigger_input_tokens` with `trigger_threshold` and check `forced` to identify the trigger. A rejected
+`trigger_input_tokens` with `trigger_threshold` and check `forced` to identify the trigger.
+`shortened=True` means the request continued with excerpts. A rejected
 tool allocation logs the remaining input and batch allowances, the allocation and its reasons. Match
 its operation ID to the tool status. On reload, usage is a current saved-history estimate and the
 latest complete batch shows a selection prepared for sending.
@@ -449,13 +580,14 @@ provider-error and exception-chain bodies.
 
 多人续写共用同一聊天、模型及有效分支的 V2 检查点和工具结果选用版本，不按参与者另建状态。
 参与者的系统指令、变量、终端说明和连接授权留在自己的请求中并计入预算。共享摘要仅接受已保存
-分支的原文和已完成输出前缀；个人提示词和变量不进入可复用摘要。服务端使用
+分支的原文和已完成输出前缀；个人提示词和变量不进入可复用摘要。再次压缩只读取上次摘要之后新增的内容。服务端使用
 `source_scope=saved_history_v1` 记录这一来源。旧记录没有证明时保留数据库原记录，回放原文。
 后续参与者不能因为自己的任务或预算设置重写已选历史版本。
 
 Collaborators share checkpoints and tool selections by chat, model and validated branch. Personal
 instructions, variables and terminal context remain actor-local and count toward the request budget.
-Reusable shared summaries contain only saved branch facts and completed output prefixes. The server
+Reusable shared summaries contain only saved branch facts and completed output prefixes. A later
+compaction reads only what was added since the previous summary. The server
 marks this provenance as `saved_history_v1`; older unproven projections replay raw without modifying
 historical selections. Approval and stop actions belong to the reply author; manual compaction is
 owner-only. Status and raw-result reads recheck current read access and branch identity. Clones do not

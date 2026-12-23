@@ -20,7 +20,11 @@
 					? 'shimmer'
 					: ''} text-gray-500 dark:text-gray-500 text-[0.9375rem] text-wrap"
 			>
-				{#if status?.error}
+				{#if status?.error && status?.shortened}
+					{$i18n.t(
+						'Older messages could not be summarized. This request used shortened excerpts. Original history is preserved.'
+					)}
+				{:else if status?.error}
 					{$i18n.t('Context compaction failed. Original history is preserved.')}
 				{:else if status?.done}
 					{$i18n.t('Context compacted')}

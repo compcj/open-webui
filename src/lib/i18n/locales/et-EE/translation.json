@@ -2790,6 +2790,7 @@
 	"Off": "Väljas",
 	"Offline Agent": "",
 	"Okay, Let's Go!": "Hea küll, lähme!",
+	"Older messages could not be summarized. This request used shortened excerpts. Original history is preserved.": "",
 	"Oldest first": "Vanimad eespool",
 	"Ollama": "Ollama",
 	"Ollama API settings updated": "Ollama API seaded uuendatud",

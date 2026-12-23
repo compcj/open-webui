@@ -337,6 +337,7 @@ V2 默认启用工具结果预算：单个结果最多占模型窗口的 **10%**
 以及历史批次的时间、当时上限和缩减原因。旧统计不完整时明确标注。升级／导入后没有采用记录的工具以原文回放。
 V2 设置中的“摘要输出预算比例”默认 **5%**，按摘要模型自身窗口计算，与显式或继承的 token 输出配置取较大值，
 再受模型容量及工具额度约束。摘要请求会分块并检查发送预算，明确超限时缩小片段重试；普通聊天预算规则不变。
+供应商报告超限时，会压缩历史、必要时降低本条回复的输出上限后重试；提示词没有变化时不会再次重试。无法生成摘要且请求超出预算时，改用标明不完整的较早消息摘录继续回复，原文不变。
 每个工作区模型可设置“压缩用最大上下文长度”，留空继承基础模型或全局值。
 升级时旧开关仅映射为关闭或原版，不自动启用 V2；切换模式保留全部原始聊天与各自摘要。
 详见[参数、预算与故障处理指南](docs/context-compaction.md)。
@@ -362,6 +363,9 @@ The V2 **Summary output budget (%)** defaults to **5%** of the summary model's o
 whichever is larger: percentage tokens or the explicit/inherited token setting, then applies model
 capacity and tool allocation limits. Summary requests are budget-checked and chunked; explicit
 context errors retry with smaller fragments. Ordinary chat budget rules stay unchanged.
+When a provider reports a context limit, V2 compacts history, lowers this reply's output limit if needed and
+retries, but never repeats an unchanged prompt a second time. If no summary can be made and the request is over
+budget, the reply continues with excerpts of older messages marked as incomplete; originals stay saved.
 Defaults are a **262144-token** window, **95%** effective window, **90%** trigger and **20000 tokens**
 of recent original context. Summary models and key parameters are configurable; each workspace model
 can override or inherit its compaction context window. Upgrades keep the previous off/legacy behavior;

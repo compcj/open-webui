@@ -701,6 +701,21 @@ status updates are disabled. Use synthetic history/provider replies for automate
 The summary performance tests count full payload estimates and tokenizer input on a fixed transcript.
 They also exercise `/health` during planning, cancellation, long text, and media at the budget boundary.
 
+To check cumulative information loss, run the synthetic inventory benchmark from the repository root
+with a cached `cl100k_base` tokenizer for comparable estimates.
+
+```sh
+PYTHONPATH=backend python backend/tests/v2_compaction_benchmark.py
+python -m pytest backend/tests/test_v2_compaction_benchmark.py -q
+```
+
+The benchmark replays 42 tool rounds in a shared chat using an in-memory store. It compares the final
+context after repeated compactions with one fresh summary of the originals. One simulated provider
+copies the evidence and a second deliberately drops one old record per rewrite. Check the inventory
+total, exact facts, citation and result ID matches, the original constraint and verbatim retention of
+the newest result. The report separates the fresh comparison from the run's token estimates. Median
+and p95 times measure local work only. Live model quality, latency and billing require separate checks.
+
 New regression locations:
 
 | Boundary                                                                                                                            | Tests                                                                                                                                           |
@@ -715,6 +730,8 @@ New regression locations:
 | Admin config/HTTP round trip, chat/model ACL, active-response guard, metadata                                                       | `backend/tests/test_context_compaction_api.py`                                                                                                  |
 | Original algorithm, legacy threshold caps and off/V2 raw replay                                                                     | `backend/tests/test_context_compaction_legacy.py`                                                                                               |
 | Provider context errors, bounded retry and streaming visibility                                                                     | `backend/tests/test_context_compaction_dispatch.py`                                                                                             |
+| Per-send recovery, overflow wording, learned trigger, back-off, excerpts and checkpoint races                                       | `backend/tests/test_context_compaction_recovery.py`                                                                                             |
+| Checkpoint validity, summary placement, retention, shared deltas, wire folding and token counts                                     | `backend/tests/test_context_compaction_content.py`                                                                                              |
 | OpenAI preset/prefix routing with persisted 100000 window and 90000 trigger                                                         | `backend/tests/test_context_compaction_model_routing.py`                                                                                        |
 | Compaction socket filtering, operation upserts and status persistence in both chat stores                                           | `backend/tests/test_context_compaction_status.py`                                                                                               |
 | Chat lifecycle events, notification ownership/deduplication and localized response status                                           | `src/lib/components/chat/Chat.context-compaction.test.ts`, `src/lib/components/chat/Messages/ResponseMessage.context-compaction.test.ts`        |
@@ -755,12 +772,13 @@ python --version
 ```sh
 python -m pytest backend/tests/test_context_compaction_v2.py backend/tests/test_context_compaction_v2_storage.py backend/tests/test_context_compaction_api.py backend/tests/test_context_compaction_dispatch.py backend/tests/test_context_compaction_legacy.py backend/tests/test_context_compaction_cleanup.py -q
 python -m pytest backend/tests/test_context_compaction_summary_safety.py backend/tests/test_context_compaction_summary_performance.py -q
+python -m pytest backend/tests/test_context_compaction_recovery.py backend/tests/test_context_compaction_content.py -q
 python -m pytest backend/tests/test_context_compaction_model_routing.py backend/tests/test_context_compaction_status.py backend/tests/test_openai_responses_payload.py backend/tests/test_web_tool_citations.py backend/tests/test_image_tool_context.py -q
 python -m pytest backend/tests/test_tool_result_budget.py backend/tests/test_tool_result_budget_integration.py backend/tests/test_tool_result_replay.py backend/tests/test_tool_result_selections.py backend/tests/test_tool_budget_accounting.py backend/tests/test_tool_result_storage.py backend/tests/test_tool_result_adapters.py backend/tests/test_context_compaction_status.py -q
 python -m pytest backend/tests -q
-npm run test:frontend -- --run --dir src src/lib/utils/tool-results.test.ts src/lib/components/chat/Messages/ResponseMessage/ToolResultViewer.test.ts
-npm run test:frontend -- --run --dir src src/lib/components/admin/Settings/Interface.context-compaction.test.ts src/lib/utils/context-compaction.test.ts src/lib/components/chat/Chat.context-compaction.test.ts src/lib/components/chat/Messages/ResponseMessage.context-compaction.test.ts src/lib/components/chat/MessageInput/ContextUsageStatus.test.ts
-npm run test:frontend -- --run --dir src
+npm run test:frontend -- --run src/lib/utils/tool-results.test.ts src/lib/components/chat/Messages/ResponseMessage/ToolResultViewer.test.ts
+npm run test:frontend -- --run src/lib/components/admin/Settings/Interface.context-compaction.test.ts src/lib/utils/context-compaction.test.ts src/lib/components/chat/Chat.context-compaction.test.ts src/lib/components/chat/Messages/ResponseMessage.context-compaction.test.ts src/lib/components/chat/MessageInput/ContextUsageStatus.test.ts
+npm run test:frontend -- --run
 npm run check
 ```
 

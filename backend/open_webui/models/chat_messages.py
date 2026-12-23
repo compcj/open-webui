@@ -81,7 +81,15 @@ def message_meta_for_user(meta: dict | None, author_id: str, user_id: str | None
         return None
     if user_id is None or author_id != user_id:
         return {'internal': True, 'type': meta.get('type')} if meta.get('internal') is True else None
-    private = {'agent', 'agent_execution', 'steering_run', 'program_calls', 'steering_origin'}
+    private = {
+        'agent',
+        'agent_execution',
+        'steering_run',
+        'program_calls',
+        'steering_origin',
+        # Status reads it on the server. Old records repeat every ancestor of the branch.
+        'tool_budget_accounting',
+    }
     return {key: value for key, value in meta.items() if key not in private}
 
 

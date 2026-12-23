@@ -172,6 +172,13 @@ Recheck this boundary when merging upstream hidden-context changes. See the
   then-effective limits and reduction reasons; never retime replay or label partial legacy data complete.
   Distinguish window C, input budget B and trigger T: remaining_tokens is T-based; input_remaining_tokens
   is B-based. Exact raw cursors allow source-validated descendant branches, never siblings/other chats.
+- Reduce failures before adding features here. What a provider's count or refusal teaches is local to one
+  reply and may lower only trigger T, the reply limit and the summary length, never B or C; the local send guard
+  teaches nothing. After an explicit overflow a provider send may be resent twice, the second time only with a
+  different prompt; never repeat an unchanged request. When no summary can be made and the request exceeds B, send
+  request-local excerpts marked incomplete; never store them, use them for `/compact`, or count them as a
+  checkpoint. Failed attempts wait for growth within the reply. Checkpoint refs carry their own version; old
+  refs keep their old rule.
 - Internal V2 summaries keep recursion protection and an independent final-send budget guard. Resolve
   the summary model's own window, reserve bounded output, and shrink source chunks on explicit overflow;
   ordinary chat budgets remain independent. Never discard raw history or rerun tools on summary retries.

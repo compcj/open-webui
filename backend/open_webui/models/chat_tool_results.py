@@ -66,7 +66,7 @@ class ChatToolResultContext(Base):
 
 
 def row_dict(row) -> dict:
-    return {column.key: copy.deepcopy(getattr(row, column.key)) for column in row.__table__.columns}
+    return {column.key: getattr(row, column.key) for column in row.__table__.columns}
 
 
 async def valid_result(db, result_id: str, branch_id: str, *, lock=False):
@@ -131,8 +131,6 @@ class ChatToolResultsTable:
 
     async def get_context(self, result_id, *, model_id, branch_id, task_hash, policy_hash, budget: int) -> dict | None:
         async with get_async_db_context() as db:
-            if not await valid_result(db, result_id, branch_id):
-                return None
             row = (
                 (
                     await db.execute(
@@ -149,10 +147,13 @@ class ChatToolResultsTable:
                 .scalars()
                 .first()
             )
-            snapshot = await read_snapshot_in_session(db, row.chat_id) if row else None
+            # Most lookups miss. Only a hit needs its source validated.
+            if row is None or not await valid_result(db, result_id, branch_id):
+                return None
+            snapshot = await read_snapshot_in_session(db, row.chat_id)
             if snapshot and snapshot.get('shared_history') and row.source_scope != 'saved_history_v1':
                 return None
-            return row_dict(row) if row else None
+            return row_dict(row)
 
     async def save_context(
         self,

@@ -117,7 +117,8 @@ async def checkpointed_commands(database):
         ref = await append_command('current', 'Current command output. ' * 500)
         assert await db.selections.register_pending('chat', 'model', [ref], branch_id='a')
         call, result = payload['messages'][-2:]
-        prefix = [v2.history_message('Handoff 3'), user, call]
+        # The running turn's request stays before the summary of its finished work.
+        prefix = [user, v2.history_message('Handoff 3'), call]
         fixed = v2.estimate_payload_tokens({**payload, 'messages': [*prefix, {**result, 'content': ''}]})
         effective = v2.resolve_budget(settings, 'model', {}, payload).input_budget
 
@@ -132,6 +133,8 @@ async def checkpointed_commands(database):
         emit.reset_mock()
         yield SimpleNamespace(
             send=send,
+            state=state,
+            payload=payload,
             checkpoints=checkpoints,
             prefix=prefix,
             fixed=fixed,
@@ -160,6 +163,94 @@ async def test_run_command_after_two_history_checkpoints(database, checkpointed_
     assert await case.send(room=120) == sent
     assert await case.checkpoints.latest_version('chat', 'model') == 3
     assert case.handoffs == ['', 'Handoff 1', 'Handoff 2']
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize('refused', [None, 200])
+async def test_an_unfitting_tool_image_does_not_block_its_text(database, checkpointed_commands, refused):
+    from open_webui.utils.context_compaction_excerpt import IMAGE_NOTE
+
+    case = checkpointed_commands
+    if refused:  # Nothing reaches a limit this small. The request must still fit the budget.
+        case.state['observed_limits'] = {'model': refused}
+    image = {'type': 'image_url', 'image_url': {'url': 'data:image/png;base64,AAAA'}}
+    parts = [{'type': 'text', 'text': 'Here are the images from the tool results above.'}, image]
+    case.payload['messages'].append({'role': 'user', 'content': parts, '_context_message_id': 'a'})
+    if refused:
+        case.payload['messages'][1:-3] = []  # No older history can make room either.
+    sent = await case.send(room=400)
+    assert [part['type'] for part in sent['messages'][-1]['content']] == ['text', 'text']
+    assert IMAGE_NOTE in sent['messages'][-1]['content'][1]['text']
+    (selected,) = await database.selections.list_selections('chat', 'model', 'a')
+    assert selected['state'] == 'prepared' and selected['text'] in sent['messages'][-2]['content']
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize('window,room,keep', [(8192, 450, True), (4096, 200, False), (8192, None, False)])
+async def test_image_fit_uses_real_pending_text_and_omission_cost(database, checkpointed_commands, window, room, keep):
+    from open_webui.utils.context_compaction_excerpt import IMAGE_NOTE
+
+    case = checkpointed_commands
+    case.state['settings'] = case.state['settings'].model_copy(update={'default_context_window': window})
+    case.payload['messages'][1:-2] = []
+    image = {'type': 'image_url', 'image_url': {'url': 'data:image/png;base64,AAAA'}}
+    parts = [{'type': 'text', 'text': 'Here are the images from the tool results above.'}, image]
+    case.payload['messages'].append({'role': 'user', 'content': parts, '_context_message_id': 'a'})
+    if room is None:
+        # The image fits beside an empty text slot but leaves just five tokens for the actual reference.
+        empty = copy.deepcopy(case.payload)
+        empty['messages'][-2]['content'] = ''
+        effective = case.state['settings'].effective_window_percent
+        room = (
+            case.v2.estimate_payload_tokens(empty)
+            + 5
+            - case.fixed
+            - (window * effective // 100 - 4096 * effective // 100)
+        )
+    sent = await case.send(room=room)
+    assert case.v2.estimate_payload_tokens(sent) <= case.state['last_usage']['input_budget']
+    assert (image in sent['messages'][-1]['content']) is keep
+    assert (IMAGE_NOTE in str(sent)) is not keep
+    (selected,) = await database.selections.list_selections('chat', 'model', 'a')
+    assert selected['state'] == 'prepared' and selected['text'] in sent['messages'][-2]['content']
+    assert case.payload['messages'][-1]['content'][-1] == image
+    assert not any(call.args[2].get('error') for call in case.emit.await_args_list)
+
+
+@pytest.mark.asyncio
+async def test_identical_resend_does_not_commit_fitted_history_or_tools(database, checkpointed_commands):
+    case = checkpointed_commands
+    case.state['rejected_send'] = {'model': 'model', 'resend': 2, 'output': 4000}
+    case.state['refused_prompts'] = [('model', 'already-refused')]
+    with (
+        patch.object(case.v2, 'prompt_fingerprint', return_value='already-refused'),
+        patch.object(database.store, 'save_context', wraps=database.store.save_context) as cache,
+        pytest.raises(case.v2.RequestUnchanged),
+    ):
+        await case.send(room=120)
+    cache.assert_not_awaited()
+    assert await case.checkpoints.latest_version('chat', 'model') == 2
+    (selected,) = await database.selections.list_selections('chat', 'model', 'a')
+    assert selected['state'] == 'pending'
+
+
+@pytest.mark.asyncio
+async def test_pending_tool_restarts_from_a_competing_checkpoint(database, checkpointed_commands):
+    case = checkpointed_commands
+    save = case.checkpoints.save_checkpoint
+
+    async def another_writer(data, *, expected_version):
+        assert expected_version == 2
+        assert await save({**data, 'summary': 'Other winner'}, expected_version=expected_version)
+        return None
+
+    with patch.object(case.checkpoints, 'save_checkpoint', side_effect=another_writer) as writer:
+        sent = await case.send(room=120)
+    assert writer.await_count == 1 and await case.checkpoints.latest_version('chat', 'model') == 3
+    assert case.v2.history_message('Other winner') in sent['messages']
+    (selected,) = await database.selections.list_selections('chat', 'model', 'a')
+    assert selected['state'] == 'prepared' and selected['text'] == sent['messages'][-1]['content']
+    assert case.v2.estimate_payload_tokens(sent) <= case.state['last_usage']['input_budget']
 
 
 @pytest.mark.asyncio
@@ -729,3 +820,34 @@ async def test_source_edit_during_preparation_rejects_stale_selected_history(dat
     if with_new:
         rows = await db.selections.list_selections('chat', 'model', 'a')
         assert next(row for row in rows if row['output_id'] == 'next')['state'] == 'pending'
+
+
+@pytest.mark.asyncio
+async def test_failed_summary_keeps_whole_history_when_new_results_can_shrink(checkpointed_commands):
+    command, v2 = checkpointed_commands, checkpointed_commands.v2
+    failed = AsyncMock(side_effect=v2.CompactionFailure('Summary request timed out or failed'))
+    previous = v2.estimate_text('Previous command output. ' * 250)
+    with patch.object(v2, 'generate_summary', failed):
+        result = await command.send(previous + 60 + 250)
+    text = json.dumps(result)
+    assert text.count('Previous command output.') == 750 and 'could not be summarized' not in text
+
+
+@pytest.mark.asyncio
+async def test_failed_summary_shortens_history_and_new_results_together(checkpointed_commands):
+    """Neither the whole history nor the full tool allowance fits, but reduced versions of both do."""
+    command, v2 = checkpointed_commands, checkpointed_commands.v2
+    failed = AsyncMock(side_effect=v2.CompactionFailure('Summary request timed out or failed'))
+    with patch.object(v2, 'generate_summary', failed):
+        result = await command.send(450)
+    assert 'could not be summarized' in json.dumps(result)
+    assert 0 < v2.estimate_text(result['messages'][-1]['content']) < 409
+
+
+@pytest.mark.parametrize('tokens,spare', [((10,), 0), ((400,), 200), ((4000,), 2000), ((200,) * 4, 288)])
+def test_new_results_never_give_up_their_reference(tokens, spare):
+    from open_webui.utils.tool_result_budget import ToolBudgetPlan
+
+    entries = [SimpleNamespace(state='pending', tokens=n) for n in tokens]
+    plan = SimpleNamespace(single=5000, live_entries=lambda _payload: entries)
+    assert ToolBudgetPlan.spare_tokens(plan, {}, sum(tokens)) == spare

@@ -2758,6 +2758,7 @@
 	"Off": "끄기",
 	"Offline Agent": "",
 	"Okay, Let's Go!": "좋아요, 시작합시다!",
+	"Older messages could not be summarized. This request used shortened excerpts. Original history is preserved.": "",
 	"Oldest first": "오래된 순",
 	"Ollama": "Ollama",
 	"Ollama API settings updated": "Ollama API 세팅이 업데이트 되었습니다.",

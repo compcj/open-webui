@@ -16,11 +16,13 @@ from types import SimpleNamespace
 
 
 def record(value):
-    return SimpleNamespace(**copy.deepcopy(value)) if isinstance(value, dict) else copy.deepcopy(value)
+    # Transitions rebind row attributes but never edit nested JSON. Copying each
+    # row's batch report made every round quadratic in the size of its batches.
+    return SimpleNamespace(**(value if isinstance(value, dict) else vars(value)))
 
 
 def record_dict(value):
-    return copy.deepcopy(value if isinstance(value, dict) else vars(value))
+    return dict(value if isinstance(value, dict) else vars(value))
 
 
 def _source_bytes(value) -> bytes:
@@ -176,8 +178,8 @@ def source_for_descriptor(branch, chat_id, descriptor, results):
     )
 
 
-def effective_selections(snapshot, chat_id, model_id, branch_id, selections, contexts):
-    branch = _BranchSources(snapshot, branch_id)
+def effective_selections(snapshot, chat_id, model_id, branch_id, selections, contexts, *, branch=None):
+    branch = branch or _BranchSources(snapshot, branch_id)
     ranks = branch.ranks
     if not ranks:
         return {}
@@ -238,7 +240,7 @@ def resolved_selection(selection, raw, context):
                 'source_fingerprint',
             )
         },
-        'batch_report': copy.deepcopy((selection.batch_report or {}).get('last_tool_batch')),
+        'batch_report': (selection.batch_report or {}).get('last_tool_batch'),
         'branch_id': selection.branch_anchor_id,
         'text': context.text if context is not None else raw.text,
         **(
@@ -286,12 +288,75 @@ def pending_selection_transition(
     sources = [source_for_descriptor(branch, chat_id, data, results) for data in descriptors]
     if any(raw is None for raw in sources):
         return None
-    effective = effective_selections(snapshot, chat_id, model_id, branch_id, selections, contexts)
+    effective = effective_selections(snapshot, chat_id, model_id, branch_id, selections, contexts, branch=branch)
     return [
         record_dict(make_pending_selection(raw, model_id, branch_id, now=now, new_id=new_id))
         for raw in {raw.id: raw for raw in sources}.values()
         if raw.id not in effective
     ]
+
+
+def _report_ref(row, raw, context_id):
+    return {
+        **{key: getattr(raw, key) for key in SOURCE_KEYS},
+        'result_id': raw.result_id,
+        'selection_id': row.id,
+        'context_id': context_id,
+        'source_hash': raw.source_hash,
+        'source_fingerprint': raw.source_fingerprint,
+    }
+
+
+def _previous_results(selections, members):
+    """Recover only the original operation of each still-valid batch member.
+
+    The row holding a decision's single report may itself have been edited out
+    of the branch. Its report can still prove a sibling's operation independently.
+    """
+
+    def decision(row):
+        return (
+            row['chat_id'],
+            row['model_id'],
+            row['branch_anchor_id'],
+            row['message_id'],
+            row['batch_id'],
+            row['decision_id'],
+            row['recorded_at'],
+        )
+
+    needed = {}
+    for row, raw, _ in members:
+        needed.setdefault(decision(vars(row)), {})[row.id] = _report_ref(row, raw, row.context_id)
+    recovered = {}
+    for holder in selections:
+        if not needed:
+            break
+        envelope = holder.get('batch_report')
+        if not envelope or holder['state'] != 'prepared' or decision(holder) not in needed:
+            continue
+        batch = envelope.get('last_tool_batch') or {}
+        if (
+            envelope.get('model') != holder['model_id']
+            or envelope.get('branch_id') != holder['branch_anchor_id']
+            or envelope.get('recorded_at') != holder['recorded_at']
+            or batch.get('decision_id') != holder['decision_id']
+            or batch.get('source_message_id') != holder['message_id']
+            or batch.get('batch_id') != holder['batch_id']
+        ):
+            continue
+        # Older decisions stored a copy per row. Read each report just once.
+        expected = needed.pop(decision(holder))
+        for ref, result in zip(envelope.get('source_refs') or [], batch.get('results') or []):
+            selection_id = result.get('selection_id')
+            if (
+                selection_id in expected
+                and ref == expected[selection_id]
+                and result.get('context_id') == ref['context_id']
+                and result.get('output_id') == ref['output_id']
+            ):
+                recovered[selection_id] = result
+    return recovered
 
 
 def prepare_selection_transition(
@@ -331,7 +396,7 @@ def prepare_selection_transition(
         source = SimpleNamespace(**{**expected, 'chat_id': chat_id})
         if stored_source(branch, source) is None:
             return None
-    effective = effective_selections(snapshot, chat_id, model_id, branch_id, selections, contexts)
+    effective = effective_selections(snapshot, chat_id, model_id, branch_id, selections, contexts, branch=branch)
     selected, newly_prepared = [], {}
     required_reports, reported_sources = set(), set()
     for choice in choices:
@@ -427,20 +492,20 @@ def prepare_selection_transition(
         # prepared member in a partially overlapping admission.
         reported_sources.update(item[1].id for item in fresh)
         report = copy.deepcopy(candidate)
+        previous = _previous_results(selections, (item for item in members if item[1].id not in newly_prepared))
         canonical_results = []
         for result, (row, raw, context) in zip(results, members):
             resolved = resolved_selection(row, raw, context)
-            if raw.id not in newly_prepared and resolved['batch_report'] is not None:
-                # Keep the winning operation's metadata too, not only
-                # its token counts. A competing caller did not make it.
-                result = next(
-                    (
-                        item
-                        for item in (row.batch_report or {}).get('last_tool_batch', {}).get('results', [])
-                        if item.get('selection_id') == row.id
-                    ),
-                    {},
-                )
+            if row.context_id is not None and context is None:
+                # Shared history replays raw text without the private projection's operation.
+                result = {}
+                report['complete'] = False
+            elif raw.id not in newly_prepared:
+                result = previous.get(row.id, {})
+                if not result:
+                    # A legacy selection may have no recoverable operation. Keep
+                    # its proven counts without attributing a later decision to it.
+                    report['complete'] = False
             canonical_results.append(
                 {
                     **result,
@@ -467,19 +532,12 @@ def prepare_selection_transition(
             'recorded_at': report['recorded_at'],
             'last_tool_batch': report,
             'source_refs': [
-                {
-                    **{key: getattr(raw, key) for key in SOURCE_KEYS},
-                    'result_id': raw.result_id,
-                    'selection_id': row.id,
-                    'context_id': result['context_id'],
-                    'source_hash': raw.source_hash,
-                    'source_fingerprint': raw.source_fingerprint,
-                }
-                for (row, raw, _), result in zip(members, canonical_results)
+                _report_ref(row, raw, result['context_id']) for (row, raw, _), result in zip(members, canonical_results)
             ],
         }
-        for row, _, _ in fresh:
-            row.batch_report = envelope
+        for position, (row, _, _) in enumerate(fresh):
+            # One row holds the report for its whole admission. Readers need a single copy.
+            row.batch_report = None if position else envelope
             row.recorded_at = report['recorded_at']
             row.decision_id = report['decision_id']
     if not required_reports <= reported_sources:
@@ -500,15 +558,16 @@ def prepare_selection_transition(
 
 def resolve_selections(snapshot, chat_id, model_id, branch_id, selections, contexts):
     """Read replay text and its accounting from the same validated branch."""
-    effective = effective_selections(snapshot, chat_id, model_id, branch_id, selections, contexts)
+    branch = _BranchSources(snapshot, branch_id)
+    effective = effective_selections(snapshot, chat_id, model_id, branch_id, selections, contexts, branch=branch)
     return (
         [resolved_selection(*item) for item in effective.values()],
-        latest_valid_accounting(snapshot, effective, chat_id, model_id, branch_id),
+        latest_valid_accounting(snapshot, effective, chat_id, model_id, branch_id, branch=branch),
     )
 
 
-def latest_valid_accounting(snapshot, effective, chat_id, model_id, branch_id):
-    branch = _BranchSources(snapshot, branch_id)
+def latest_valid_accounting(snapshot, effective, chat_id, model_id, branch_id, *, branch=None):
+    branch = branch or _BranchSources(snapshot, branch_id)
     reports = [
         item[0].batch_report
         for item in effective.values()
@@ -528,7 +587,7 @@ def latest_valid_accounting(snapshot, effective, chat_id, model_id, branch_id):
             continue
         batch = report.get('last_tool_batch') or {}
         refs = report.get('source_refs') or []
-        if batch.get('complete') is not True or not refs or len(refs) != len(batch.get('results') or []):
+        if type(batch.get('complete')) is not bool or not refs or len(refs) != len(batch.get('results') or []):
             continue
         valid = True
         for ref in refs:
@@ -556,6 +615,8 @@ def latest_valid_accounting(snapshot, effective, chat_id, model_id, branch_id):
                 and raw.message_id == batch.get('source_message_id')
                 and raw.batch_id == batch.get('batch_id')
             }
-            resolved['last_tool_batch']['complete'] = current_ids == {ref['selection_id'] for ref in refs}
+            resolved['last_tool_batch']['complete'] = batch['complete'] and current_ids == {
+                ref['selection_id'] for ref in refs
+            }
             return resolved
     return None

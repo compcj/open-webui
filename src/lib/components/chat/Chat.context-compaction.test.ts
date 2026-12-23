@@ -105,7 +105,7 @@ const createChat = () => {
 			sibling: { model: 'other', content: '', statusHistory: [] }
 		} };
 		${declarations}
-		return { event: chatEventHandler, history, usage: () => serverContextUsage };
+		return { event: chatEventHandler, history, usage: () => serverContextUsage, labels: () => $contextCompactions };
 	`;
 	return {
 		toast,
@@ -148,6 +148,17 @@ describe('compaction lifecycle in chat', () => {
 		const failure = status(true, { error: true, description: 'Summary timed out' });
 		await chat.event(event(failure));
 		expect(chat.history.messages.reply.statusHistory).toEqual([failure]);
+	});
+	it('labels a failed reply but not one that continues with shortened history', async () => {
+		const chat = createChat();
+		await chat.event(event(status()));
+		expect(chat.labels()).toEqual({ reply: 'in_progress' });
+		await chat.event(event(status(true, { error: true })));
+		expect(chat.labels()).toEqual({ reply: { error: 'Context compaction failed' } });
+		const shortened = status(true, { error: true, shortened: true });
+		await chat.event(event(shortened));
+		expect(chat.labels()).toEqual({});
+		expect(chat.history.messages.reply.statusHistory.at(-1)).toEqual(shortened);
 	});
 	it('keeps another model branch status on that branch and rejects its usage', async () => {
 		const chat = createChat();
