@@ -310,9 +310,9 @@ def test_generated_image_history_keeps_later_attachments_on_their_user_turns(run
     assert all(set(msg) == {'role', 'content'} for msg in payload['messages'] if msg['role'] == 'user')
 
 
-@pytest.mark.parametrize('stateful', [False, True])
+@pytest.mark.parametrize('stateful,native', [(False, False), (True, False), (False, True)])
 @pytest.mark.parametrize('vision', [False, True, None])
-def test_real_native_followup_dispatch_sends_pixels_only_to_vision_models(runtime, stateful, vision):
+def test_real_native_followup_dispatch_sends_pixels_only_to_vision_models(runtime, stateful, native, vision):
     output = result_output(runtime)
     capture = AsyncMock()
     ns = runtime.ns
@@ -320,7 +320,10 @@ def test_real_native_followup_dispatch_sends_pixels_only_to_vision_models(runtim
         output=output,
         form_data={'messages': [{'role': 'user', 'content': 'Draw a tree'}]},
         model_id='model',
-        model={'info': {'meta': {'capabilities': None if vision is None else {'vision': vision}}}},
+        model={
+            'native_tool_images': native,
+            'info': {'meta': {'capabilities': None if vision is None else {'vision': vision}}},
+        },
         metadata={},
         ENABLE_RESPONSES_API_STATEFUL=stateful,
         last_response_id='previous',
@@ -338,10 +341,14 @@ def test_real_native_followup_dispatch_sends_pixels_only_to_vision_models(runtim
     if vision is not False:
         expected = (
             {'type': 'input_image', 'image_url': IMAGE_DATA}
-            if stateful
+            if stateful or native
             else {'type': 'image_url', 'image_url': {'url': IMAGE_DATA}}
         )
         assert visual == [expected]
+        if native:
+            message = next(m for m in payload['messages'] if m.get('tool_call_id') == 'call-1')
+            assert expected in message['content']
+            assert payload['messages'][-1] is message
         ns['get_image_base64_from_url'].assert_awaited_once_with(IMAGE_URL, user=ns['user'])
     else:
         assert visual == []

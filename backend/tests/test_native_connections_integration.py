@@ -430,6 +430,7 @@ async def test_manual_native_models_keep_prefix_tags_and_skip_discovery(protocol
     assert model['id'] == 'prefix.custom-model'
     assert model['tags'] == [{'name': 'Team'}]
     assert model['connection_type'] == 'external'
+    assert model['native_tool_images'] is True
     ns['get_models_request'].assert_not_awaited()
 
 
@@ -504,3 +505,75 @@ async def test_only_server_chat_completions_use_the_strict_wire_form(sender, con
     else:
         assert [m['role'] for m in body['messages']] == ['system', 'user', 'assistant', 'tool']
         assert body['messages'][-1]['content'].endswith(reminder['content'])
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize('protocol', ['gemini', 'anthropic'])
+async def test_native_chat_never_redirects_provider_headers(sender, protocol):
+    request, ns, _ = sender
+    response = SimpleNamespace(status=307, headers={'Location': 'https://other.example.test/'})
+    send = AsyncMock(return_value=response)
+    ns['get_session'] = AsyncMock(return_value=SimpleNamespace(request=send))
+    ns['get_openai_connection'] = AsyncMock(
+        return_value=('https://gateway.example.test/v1?tenant=a', 'synthetic', {'api_type': protocol})
+    )
+    with pytest.raises(HTTPException) as caught:
+        await ns['generate_chat_completion'](
+            request, {'model': 'connection.native-test', 'stream': True}, SimpleNamespace(role='admin')
+        )
+    assert caught.value.status_code == 502
+    assert send.await_args.kwargs['allow_redirects'] is False
+    assert send.await_count == 1
+    ns['cleanup_response'].assert_awaited_once_with(response, None)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize('protocol', ['gemini', 'anthropic'])
+async def test_messages_path_skips_unused_native_token_count(sender, protocol):
+    request, ns, _ = sender
+    ns.update(
+        app=ns['router'],
+        openai=SimpleNamespace(
+            count_anthropic_tokens=AsyncMock(),
+            get_openai_connection=AsyncMock(return_value=('https://gateway.example.test', '', {'api_type': protocol})),
+        ),
+        passthrough_anthropic_messages=AsyncMock(return_value={'type': 'message'}),
+        convert_anthropic_payload_to_chat_completions=lambda form, params: form,
+        chat_completion=AsyncMock(return_value={'choices': []}),
+        convert_chat_completions_response_to_anthropic=lambda data, **kwargs: {'type': 'message'},
+    )
+    load_functions(ns, 'utils/anthropic.py', {'is_anthropic_messages_passthrough'})
+    load_functions(ns, 'main.py', {'generate_messages'})
+    result = await ns['generate_messages'](request, {'model': 'connection.native-test'}, object())
+    assert result == {'type': 'message'}
+    ns['openai'].count_anthropic_tokens.assert_not_awaited()
+    assert ns['passthrough_anthropic_messages'].await_count == (protocol == 'anthropic')
+    assert ns['chat_completion'].await_count == (protocol == 'gemini')
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize('count', [True, False])
+async def test_anthropic_explicit_endpoints_preserve_gateway_query_and_limit_redirects(sender, count):
+    request, ns, _ = sender
+    base = 'https://gateway.example.test/prefix/v1/?tenant=a%2Fb'
+    payload = {'model': 'test', 'messages': [{'role': 'user', 'content': 'Hello'}]}
+    target = AsyncMock(return_value=('test', payload, base, 'synthetic', {}, {}))
+    response = SimpleNamespace(status=200, headers={}, json=AsyncMock(return_value={'input_tokens': 7}))
+    send = AsyncMock(return_value=response)
+    ns.update(
+        get_anthropic_request_target=target,
+        openai=SimpleNamespace(get_anthropic_request_target=target),
+        get_session=AsyncMock(return_value=SimpleNamespace(request=send)),
+    )
+    load_functions(ns, 'routers/openai.py', {'count_anthropic_tokens'})
+    load_functions(ns, 'main.py', {'passthrough_anthropic_messages'})
+    call = ns['count_anthropic_tokens' if count else 'passthrough_anthropic_messages']
+    assert await call(request, payload, object()) == (7 if count else {'input_tokens': 7})
+    path = 'messages/count_tokens' if count else 'messages'
+    assert send.await_args.kwargs['url'] == f'https://gateway.example.test/prefix/v1/{path}?tenant=a%2Fb'
+    assert send.await_args.kwargs['allow_redirects'] is False
+    response.status = 307
+    with pytest.raises(HTTPException) as caught:
+        await call(request, payload, object())
+    assert caught.value.status_code == 502
+    assert ns['cleanup_response'].await_count == 2

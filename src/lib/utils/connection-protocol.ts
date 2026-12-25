@@ -38,7 +38,18 @@ export const connectionRequestRoute = (url: string, protocol?: string) => {
 		gemini: 'models/{model}:generateContent',
 		anthropic: 'messages'
 	};
-	const route = routes[normalizeConnectionProtocol(protocol)] ?? 'chat/completions';
+	const type = normalizeConnectionProtocol(protocol);
+	const route = routes[type] ?? 'chat/completions';
+	if (isNativeConnectionProtocol(type)) {
+		// Mirror the nonstreaming endpoint and keep gateway query values encoded as entered.
+		const [base, ...parts] = url.split('#', 1)[0].split('?');
+		const query = parts
+			.join('?')
+			.split('&')
+			.filter((field) => field && (type !== 'gemini' || !new URLSearchParams(field).has('alt')))
+			.join('&');
+		return `${base.replace(/\/+$/, '')}/${route}${query ? `?${query}` : ''}`;
+	}
 	return `${url.replace(/\/$/, '')}/${route}`;
 };
 

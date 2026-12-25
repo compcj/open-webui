@@ -505,8 +505,10 @@ async def get_anthropic_request_target(request: Request, form_data: dict, user: 
 
 async def count_anthropic_tokens(request: Request, form_data: dict, user: UserModel) -> int:
     """Forward an Anthropic token-count request through an OpenAI-compatible connection."""
+    from open_webui.utils.native_providers import endpoint_url
+
     requested_model, payload, url, key, headers, cookies = await get_anthropic_request_target(request, form_data, user)
-    request_url = f'{url.rstrip("/")}/messages/count_tokens'
+    request_url = endpoint_url(url, 'messages/count_tokens')
     response = None
 
     try:
@@ -517,9 +519,12 @@ async def count_anthropic_tokens(request: Request, form_data: dict, user: UserMo
             data=JSONCodec.dumps(payload),
             headers=headers,
             cookies=cookies,
+            allow_redirects=False,
             ssl=AIOHTTP_CLIENT_SESSION_SSL,
             timeout=get_client_timeout(),
         )
+        if 300 <= response.status < 400:
+            raise HTTPException(status_code=502, detail='Anthropic token counting does not follow redirects')
 
         try:
             response_data = await response.json(loads=JSONCodec.loads)
@@ -537,7 +542,10 @@ async def count_anthropic_tokens(request: Request, form_data: dict, user: UserMo
                 requested_model=requested_model,
                 upstream_error=response_data,
             )
-            raise HTTPException(status_code=response.status, detail=response_data)
+            retry_headers = {
+                k: v for k, v in response.headers.items() if k.lower() in ('retry-after', 'retry-after-ms')
+            }
+            raise HTTPException(status_code=response.status, detail=response_data, headers=retry_headers)
 
         input_tokens = response_data.get('input_tokens') if isinstance(response_data, dict) else None
         if isinstance(input_tokens, bool) or not isinstance(input_tokens, int) or input_tokens < 0:
@@ -779,6 +787,12 @@ async def get_all_models_responses(request: Request, user: UserModel) -> list:
                 # Remove name key if its value is None #16689
                 if 'name' in model and model['name'] is None:
                     del model['name']
+
+                # This shapes tool output before dispatch. Only the saved connection
+                # selects the transport, including for manually entered model IDs.
+                model.pop('native_tool_images', None)
+                if api_config.get('api_type') in ('gemini', 'anthropic'):
+                    model['native_tool_images'] = True
 
                 if prefix_id:
                     model['id'] = f'{prefix_id}.{model.get("id", model.get("name", ""))}'
@@ -1858,9 +1872,12 @@ async def generate_chat_completion(
                 cookies=cookies,
                 ssl=AIOHTTP_CLIENT_SESSION_SSL,
                 timeout=get_client_timeout(stream=is_streaming_request),
+                **({'allow_redirects': False} if is_native else {}),
             )
 
         r = await send_request()
+        if is_native and 300 <= r.status < 400:
+            raise HTTPException(status_code=502, detail='Native model connections do not follow redirects')
 
         # Check if response is SSE
         if 'text/event-stream' in r.headers.get('Content-Type', ''):

@@ -1027,8 +1027,8 @@ These commands do not install or download dependencies.
 Run from the repository root. Use isolated development data for any application/runtime checks.
 
 ```sh
-python -m pytest backend/tests/test_native_provider_adapters.py backend/tests/test_native_connections_integration.py backend/tests/test_native_replay_budget.py backend/tests/test_connection_headers.py backend/tests/test_tool_citation_replay.py backend/tests/test_gemini_tool_schema.py backend/tests/test_context_compaction_v2.py backend/tests/test_context_compaction_dispatch.py -q
-npm run test:frontend -- --run src/lib/utils/connection-protocol.test.ts src/lib/utils/connection-headers.test.ts src/lib/components/AddConnectionModal.test.ts
+python -m pytest backend/tests/test_native_provider_adapters.py backend/tests/test_native_connections_integration.py backend/tests/test_native_replay_budget.py backend/tests/test_connection_headers.py backend/tests/test_tool_citation_replay.py backend/tests/test_gemini_tool_schema.py backend/tests/test_context_compaction_v2.py backend/tests/test_context_compaction_dispatch.py backend/tests/test_native_discovery.py backend/tests/test_native_stream_safety.py backend/tests/test_native_reused_call_ids.py backend/tests/test_image_tool_context.py -q
+npm run test:frontend -- --run src/lib/apis/openai/index.test.ts src/lib/utils/connection-protocol.test.ts src/lib/utils/connection-headers.test.ts src/lib/components/AddConnectionModal.test.ts
 npm run check
 ```
 
@@ -1044,6 +1044,10 @@ Comparing totals or only changed files does not establish that the full check ha
 | Native payloads, streams, discovery, thinking and signatures                          | `backend/tests/test_native_provider_adapters.py`                                                   |
 | Mocked transport/discovery, dispatch errors and approvals without duplicate execution | `backend/tests/test_native_connections_integration.py`                                             |
 | Native wire/signature/media budgeting and multi-round saved replay                    | `backend/tests/test_native_replay_budget.py`                                                       |
+| Native pagination, gateway queries, redirects and malformed lists                     | `backend/tests/test_native_discovery.py`                                                           |
+| Terminal events, incomplete batches and cumulative usage                              | `backend/tests/test_native_stream_safety.py`                                                       |
+| Reused IDs, signed continuations and image tool results                               | `backend/tests/test_native_reused_call_ids.py`, `backend/tests/test_image_tool_context.py`         |
+| Provider verification errors                                                          | `src/lib/apis/openai/index.test.ts`                                                                |
 | Explicit protocol, defaults and saved configuration                                   | `src/lib/utils/connection-protocol.test.ts`                                                        |
 | Actual modal initialization, protocol switching, verification and save handlers       | `src/lib/components/AddConnectionModal.test.ts`                                                    |
 | Frontend header validation and native reserved names                                  | `src/lib/utils/connection-headers.test.ts`                                                         |

@@ -63,6 +63,15 @@ describe('administrator connection protocols', () => {
 			`https://custom.example/v1/${route}`
 		);
 	});
+	it.each([
+		['gemini', 'models/{model}:generateContent', 'tenant=a%2Fb&tenant=lab'],
+		['anthropic', 'messages', 'tenant=a%2Fb&alt=json&tenant=lab']
+	])('previews a %s gateway path before the query', (protocol, route, query) => {
+		const url = 'https://gateway.example.test/v1/?tenant=a%2Fb&alt=json&tenant=lab#fragment';
+		expect(connectionRequestRoute(url, protocol)).toBe(
+			`https://gateway.example.test/v1/${route}?${query}`
+		);
+	});
 	it('rejects native Azure combinations explicitly', () => {
 		expect(validateConnectionProtocol('gemini', true)).toBe(
 			'Native Gemini and Anthropic APIs cannot use Azure OpenAI.'

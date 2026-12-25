@@ -32,6 +32,9 @@ def load_functions(namespace, path, names):
     if path == 'utils/middleware.py':
         from unittest.mock import AsyncMock
 
+        from open_webui.utils.images.context import should_flatten_tool_images
+
+        namespace.setdefault('should_flatten_tool_images', should_flatten_tool_images)
         namespace.setdefault('has_upcoming_reply', AsyncMock(return_value=False))
         namespace.setdefault('get_response_usage', lambda data: data.get('usage', {}))
         if 'build_terminal_file_tool_result' in names:
