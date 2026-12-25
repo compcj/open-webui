@@ -46,7 +46,9 @@ def load_functions(namespace, path, names):
         namespace.setdefault('set_audit_model', lambda model_id: None)
     if path == 'utils/middleware.py':
         if 'get_source_context' in names:
-            names.update({'get_citation_ids', 'split_paragraphs', 'mark_paragraphs', 'get_source_paragraphs'})
+            names.update(
+                {'get_citation_ids', 'split_paragraphs', 'cut_block', 'mark_paragraphs', 'get_source_paragraphs'}
+            )
         if 'streaming_chat_response_handler' in names:
             from unittest.mock import AsyncMock
 
@@ -103,7 +105,14 @@ def load_functions(namespace, path, names):
             and any(
                 isinstance(t, ast.Name)
                 and t.id
-                in {'PARAGRAPH_IDS_KEY', 'FILE_CONTEXT_RE', 'CITATION_TOOL_NAMES', 'SENTENCE_END_RE', 'BLANK_LINE_RE'}
+                in {
+                    'PARAGRAPH_IDS_KEY',
+                    'FILE_CONTEXT_RE',
+                    'CITATION_TOOL_NAMES',
+                    'SENTENCE_END_RE',
+                    'BLANK_LINE_RE',
+                    'BLOCK_BREAK_RES',
+                }
                 for t in node.targets
             )
         ] + nodes
@@ -359,6 +368,46 @@ async def test_file_only_rag_keeps_its_template_and_placement(runtime, system_co
     assert 'FILE TEMPLATE' in target['content']
     assert 'File evidence' in target['content']
     assert '<tool_sources>' not in str(messages)
+
+
+def test_citation_splits_skip_whitespace_without_copying_the_remaining_file(runtime):
+    class MeasuredText(str):
+        sliced_chars = 0
+
+        def __getitem__(self, key):
+            part = super().__getitem__(key)
+            if isinstance(key, slice):
+                self.sliced_chars += len(part)
+            return part
+
+    text = MeasuredText('  ' + 'Alpha.\t\u2003Bravo.\r\n' * 64)
+    spans = runtime.ns['split_paragraphs'](text, 8)
+    assert spans == [(start, start + 6) for start in range(2, len(text), 8)]
+    # Count characters sliced instead of timing the test on different machines.
+    assert text.sliced_chars <= 4 * len(text)
+
+
+@pytest.mark.asyncio
+async def test_file_rag_and_native_citations_share_chunk_size_and_keep_original_offsets(runtime):
+    ns = runtime.ns
+    runtime.config['rag.chunk_size'] = 128
+    text = 'x' * 500
+    raw = json.dumps({'id': 'file-1', 'filename': 'manual.txt', 'content': text})
+    sources = ns['get_citation_source_from_tool_result']('view_file', {}, raw)
+    source_ids = {}
+    messages = await ns['apply_source_context_to_messages'](
+        ns['request'], ns['form_data']['messages'], sources, source_ids, ns['user_message']
+    )
+    assert '[1#4] ' + text[384:] in messages[-1]['content']
+    assert sources[0]['document'] == [text]
+    assert sources[0]['paragraphs'][0][-1] == {'id': 4, 'start': 384, 'end': 500}
+
+    result = {'content': raw}
+    await ns['attach_tool_citations'](result, 'view_file', {}, {}, source_ids, ns['event_emitter'])
+    assert result['content'] == raw
+    assert '[1#5] 0-128, [1#6] 128-256, [1#7] 256-384, [1#8] 384-500' in result['citation_context']
+    assert result['citation_sources'][0]['document'] == [text]
+    assert runtime.events[0]['data']['paragraphs'][0][-1] == {'id': 8, 'start': 384, 'end': 500}
 
 
 @pytest.mark.asyncio

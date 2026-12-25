@@ -1064,6 +1064,10 @@ def multipart_fields(form):
 def test_selected_pair_routes_generation_and_openai_edit_to_independent_credentials(image_router, monkeypatch):
     router = image_router.module
     state = image_router.state
+    audit = SimpleNamespace(metadata={})
+    ns = {'audit_context': SimpleNamespace(get=lambda: audit)}
+    load_functions(ns, 'utils/audit.py', {'set_audit_model'})
+    monkeypatch.setattr(router, 'set_audit_model', ns['set_audit_model'])
     state.values['images.edit.enable'] = True
     state.values['images.edit.model'] = 'global-edit'
     state.values['images.edit.openai.api_key'] = 'global-edit-key'
@@ -1093,21 +1097,25 @@ def test_selected_pair_routes_generation_and_openai_edit_to_independent_credenti
     source = 'data:image/png;base64,aW1hZ2U='
 
     asyncio.run(
-        router.image_generations(
+        router.generate_images(
             SimpleNamespace(),
             router.CreateImageForm(prompt='generate', engine_id='paired'),
             user=SimpleNamespace(id='user-1', role='user'),
         )
     )
     generation_call = state.posts[-1]
+    pair = asyncio.run(image_router.connections.get_shortcut('paired'))
+    assert audit.metadata['model_id'] == pair['generation_model']
+    audit.metadata.clear()
     asyncio.run(
-        router.image_edits(
+        router.edit_images(
             SimpleNamespace(),
             router.EditImageForm(prompt='edit', image=source, engine_id='paired'),
             user=SimpleNamespace(id='user-1', role='user'),
         )
     )
     edit_call = state.posts[-1]
+    assert audit.metadata['model_id'] == pair['edit_model']
 
     assert generation_call['headers']['Authorization'] == 'Bearer generation-secret'
     assert edit_call['url'] == 'https://edit.example.test/v1/images/edits?api-version=2026-09-21'

@@ -46,6 +46,7 @@
 		defaultPermissionsPrompt = DEFAULT_TOOL_PERMISSIONS_AUTO_PROMPT;
 		toolSearchEmbeddingModel = TOOL_SEARCH_EMBEDDING_MODEL;
 		chatConfig = {
+			NATIVE_AGENT_AUTO_REVIEWER: 'webui',
 			CONTEXT_COMPACTION_MODE: settings.ENABLE_CONTEXT_COMPACTION ? 'legacy' : 'off',
 			CONTEXT_COMPACTION_V2_SUMMARY_OUTPUT_PERCENT: 5,
 			CONTEXT_COMPACTION_V2_TOOL_BUDGET_ENABLED: true,
@@ -117,6 +118,9 @@
 		ENABLE_TOOL_CALL_LABELS: $i18n.t('settings.admin.interface.toolCallLabels.label'),
 		ENABLE_TOOL_PERMISSIONS: $i18n.t('settings.admin.interface.toolPermissions.label'),
 		ENABLE_TOOL_PERMISSIONS_AUTO: $i18n.t('settings.admin.interface.toolPermissionsAuto.label'),
+		NATIVE_AGENT_AUTO_REVIEWER: $i18n.t(
+			'settings.admin.interface.toolPermissionsAutoReviewer.label'
+		),
 		TOOL_PERMISSIONS_AUTO_ENGINE: $i18n.t(
 			'settings.admin.interface.toolPermissionsAutoEngine.label'
 		),
@@ -997,6 +1001,18 @@
 						/>
 					</AdminSettingRow>
 					{#if chatConfig.ENABLE_TOOL_PERMISSIONS_AUTO}
+						<AdminSettingRow
+							label={$i18n.t('settings.admin.interface.toolPermissionsAutoReviewer.label')}
+							let:labelId
+						>
+							<SettingsSelect
+								id={`${labelId}-control`}
+								bind:value={chatConfig.NATIVE_AGENT_AUTO_REVIEWER}
+							>
+								<option value="webui">{$i18n.t('WebUI reviewer')}</option>
+								<option value="native">{$i18n.t('Native reviewer when supported')}</option>
+							</SettingsSelect>
+						</AdminSettingRow>
 						<AdminSettingRow
 							label={$i18n.t('settings.admin.interface.toolPermissionsAutoEngine.label')}
 							let:labelId

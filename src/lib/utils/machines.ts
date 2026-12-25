@@ -3,6 +3,36 @@ import { toast } from 'svelte-sonner';
 import { updateChatById } from '$lib/apis/chats';
 import { isSavedChatId } from '$lib/utils/chatId';
 
+type BrowserPreferences = Record<string, string | undefined>;
+
+// Offline managed machines keep their selection. Personal URLs must belong to this account.
+export const preferredMachineId = (
+	storage: BrowserPreferences,
+	isAvailable: (id: string) => boolean
+) => {
+	const id = storage.selectedMachineId;
+	if (!id || (/^https?:\/\//i.test(id) && !isAvailable(id))) return null;
+	return id;
+};
+
+// A legacy browser preference can belong to a previous login. Only migrate an available machine.
+export const restoreMachineId = (
+	storage: BrowserPreferences,
+	available: { id?: string; url?: string }[]
+) => {
+	const isAvailable = (id: string) =>
+		available.some((machine) => (machine.id || machine.url) === id);
+	const legacy = storage.selectedTerminalId;
+	if (legacy !== undefined) {
+		if (storage.selectedMachineId === undefined && legacy) {
+			if (!isAvailable(legacy)) return null;
+			storage.selectedMachineId = legacy;
+		}
+		delete storage.selectedTerminalId;
+	}
+	return preferredMachineId(storage, isAvailable);
+};
+
 // Select a chat's machine at once, saving it to the chat in the background.
 export const selectMachine = (
 	selectedMachineId: Pick<Writable<string | null>, 'set'>,
@@ -11,6 +41,7 @@ export const selectMachine = (
 ) => {
 	selectedMachineId.set(id);
 	// New chats start on the last pick.
+	delete localStorage.selectedTerminalId;
 	if (id) localStorage.selectedMachineId = id;
 	else delete localStorage.selectedMachineId;
 	if (isSavedChatId(chatId))

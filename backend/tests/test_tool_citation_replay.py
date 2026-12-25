@@ -393,8 +393,10 @@ async def test_frozen_context_is_not_regenerated(pipeline):
     assert len(pipeline.events) == 1
 
 
-def test_initial_request_installs_fixed_rules_once_before_sources(pipeline):
+@pytest.mark.parametrize('branch_ids', [None, {}, {'earlier': 1}])
+def test_initial_request_installs_fixed_rules_once_before_sources(pipeline, branch_ids):
     ns = pipeline.ns
+    ns['branch_ids'] = branch_ids
     tree = ast.parse((BACKEND / 'utils/middleware.py').read_text(encoding='utf-8'))
     process = next(
         node for node in tree.body if isinstance(node, ast.AsyncFunctionDef) and node.name == 'process_chat_payload'
@@ -421,6 +423,8 @@ def test_initial_request_installs_fixed_rules_once_before_sources(pipeline):
         system = ns['form_data']['messages'][0]['content']
         assert system.startswith('Resolved model prompt')
         assert system.count('### Tool sources and citations') == int(enabled)
+        assert ('Source IDs are local to each assistant reply' in system) == (enabled and branch_ids is None)
+        assert ('Source IDs continue across replies' in system) == (enabled and branch_ids is not None)
         assert '<tool_sources>' not in system
 
 

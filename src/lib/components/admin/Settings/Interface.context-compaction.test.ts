@@ -17,15 +17,16 @@ const names = new Set([
 	'updateHandler',
 	'saving'
 ]);
-const declarations = parse(source)
+const component = parse(source);
+const declarations = component
 	.instance!.content.body.flatMap((node: any) => node.declarations ?? [])
 	.filter((node: any) => names.has(node.id?.name))
 	.map((node: any) => `let ${source.slice(node.start, node.end)};`)
 	.join('\n');
-const createForm = () => {
+const createForm = (initial = {}) => {
 	const updateChatConfig = vi.fn(async (_token, config) => ({ ...config }));
 	const body = `
-        const { updateChatConfig, isValidToolBudgetPercent } = dependencies;
+        const { updateChatConfig, isValidToolBudgetPercent, initial } = dependencies;
         const settings = {}, tick = async () => {}; let savedConfig;
         let visibility = {}; const setInterfaceVisibility = async () => ({});
         const adminConfig = {}, updateAdminConfig = async () => ({}), getBackendConfig = async () => ({}), config = {set: () => {}};
@@ -33,7 +34,7 @@ const createForm = () => {
         const appConfig = { update: () => {} };
         const toast = { error: text => { throw new Error(text); } }, saveHandler = () => {};
         ${declarations}
-        chatConfig = {TOOL_SEARCH_ALWAYS_LOADED:[]};
+        chatConfig = {TOOL_SEARCH_ALWAYS_LOADED:[], ...initial};
  readChatConfigMetadata();
  return { config: chatConfig, save: updateHandler };
     `;
@@ -44,7 +45,7 @@ const createForm = () => {
 			transpileModule(body, {
 				compilerOptions: { target: ScriptTarget.ES2022 }
 			}).outputText
-		)({ updateChatConfig, isValidToolBudgetPercent })
+		)({ updateChatConfig, isValidToolBudgetPercent, initial })
 	};
 };
 
@@ -71,4 +72,52 @@ describe('admin summary output percentage', () => {
 			expect(form.updateChatConfig).not.toHaveBeenCalled();
 		}
 	);
+});
+
+describe('Native Agent Auto review', () => {
+	it('offers both reviewers when automatic tool permissions are enabled', () => {
+		const choices: string[][] = [];
+		function visit(node: any, auto = false) {
+			if (
+				node.type === 'IfBlock' &&
+				node.expression.property?.name === 'ENABLE_TOOL_PERMISSIONS_AUTO'
+			) {
+				auto = true;
+			}
+			if (
+				auto &&
+				node.name === 'SettingsSelect' &&
+				node.attributes.some(
+					(attr: any) =>
+						attr.type === 'Binding' &&
+						attr.expression.property?.name === 'NATIVE_AGENT_AUTO_REVIEWER'
+				)
+			) {
+				choices.push(
+					node.children
+						.filter((item: any) => item.name === 'option')
+						.map(
+							(item: any) =>
+								item.attributes.find((attr: any) => attr.name === 'value').value[0].data
+						)
+				);
+			}
+			for (const child of node.children ?? []) visit(child, auto);
+		}
+		visit(component.html);
+		expect(choices).toEqual([['webui', 'native']]);
+	});
+
+	it('defaults to WebUI and saves the selected reviewer independently of the Auto engine', async () => {
+		const form = createForm({ TOOL_PERMISSIONS_AUTO_ENGINE: 'decisions' });
+		expect(form.config.NATIVE_AGENT_AUTO_REVIEWER).toBe('webui');
+		form.config.NATIVE_AGENT_AUTO_REVIEWER = 'native';
+		await form.save();
+		const saved = form.updateChatConfig.mock.calls[0][1];
+		expect(saved).toMatchObject({
+			NATIVE_AGENT_AUTO_REVIEWER: 'native',
+			TOOL_PERMISSIONS_AUTO_ENGINE: 'decisions'
+		});
+		expect(createForm(saved).config.NATIVE_AGENT_AUTO_REVIEWER).toBe('native');
+	});
 });

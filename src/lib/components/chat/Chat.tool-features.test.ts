@@ -1,4 +1,4 @@
-import { machineIdOf, metaMachineIdOf } from '$lib/utils/machines';
+import { machineIdOf, metaMachineIdOf, preferredMachineId } from '$lib/utils/machines';
 import { readFileSync } from 'node:fs';
 import { parse } from 'svelte/compiler';
 import { get, writable } from 'svelte/store';
@@ -112,7 +112,7 @@ const createChat = (initialSettings: Record<string, any> = {}) => {
 			cancel: () => cancelWebSearch(),
 			state: () => ({ knowledgeWriteEnabled, webSearchEnabled, imageGenerationEnabled, webSearchConfirmed, showWebSearchConfirm, settings: $settings }),
 			select: (ids, atId) => { selectedModels = ids; atSelectedModel = $models.find(m => m.id === atId); selectedModelIds = atId ? [atId] : ids; },
-			config: $config, models: $models, settings, user, localStorage,
+			config: $config, models: $models, settings, user, localStorage, isMachineAvailable,
 			newChat: () => { chatIdProp = ''; return resetInput(); },
 			pendingSubmit: text => { pendingWebSearchPrompt = text; },
 			unloadTools: () => { $tools = null; },
@@ -128,6 +128,32 @@ const createChat = (initialSettings: Record<string, any> = {}) => {
 
 afterEach(() => {
 	vi.useRealTimers();
+});
+
+describe('personal machine preference for new chats', () => {
+	it('rechecks the current account, permission and enabled connection on each read', () => {
+		const url = 'https://personal.test';
+		const chat = createChat({ terminalServers: [{ url, enabled: true }] });
+		chat.localStorage.selectedMachineId = url;
+		chat.config.features.enable_tool_servers = true;
+		const selected = () => preferredMachineId(chat.localStorage, chat.isMachineAvailable);
+		expect(selected()).toBeNull();
+		chat.config.features.enable_direct_integrations = true;
+		expect(selected()).toBe(url);
+		chat.user.set({ id: 'user-b', role: 'user' });
+		expect(selected()).toBeNull();
+		chat.settings.set({ terminalServers: [{ url: 'https://other.test', enabled: true }] });
+		chat.user.set({
+			id: 'user-b',
+			role: 'user',
+			permissions: { features: { direct_tool_servers: true } }
+		});
+		expect(selected()).toBeNull();
+		chat.settings.set({ terminalServers: [{ url, enabled: false }] });
+		expect(selected()).toBeNull();
+		chat.settings.set({ terminalServers: [{ url, enabled: true }] });
+		expect(selected()).toBe(url);
+	});
 });
 
 describe('knowledge, memory and notes controls', () => {

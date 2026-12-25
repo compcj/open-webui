@@ -48,7 +48,13 @@
 	// Earlier wording, kept so i18n:parse does not drop its translations:
 	// $i18n.t('MCP support is experimental and its specification changes often, which can lead to incompatibilities. OpenAPI specification support is directly maintained by the Open WebUI team, making it the more reliable option for compatibility.')
 	// $i18n.t('Read more →')
-	let type = 'mcp'; // 'openapi', 'mcp'
+	const initialType = () => {
+		// Personal servers always use OpenAPI, including entries previously saved as MCP.
+		if (direct) return 'openapi';
+		if (connection) return connection.type ?? 'openapi';
+		return openapi ? 'openapi' : 'mcp';
+	};
+	let type = initialType();
 
 	let url = '';
 
@@ -65,20 +71,35 @@
 	let accessGrants = [];
 
 	let id = '';
+	let generatedId = '';
 	let name = '';
 	let description = '';
 
-	let oauthClientInfo: Record<string, unknown> | null = null;
+	// Registration binds the server metadata and callback to this endpoint and connection ID.
+	let registration: {
+		info: unknown;
+		saved: boolean;
+		auth_type: string;
+		url: string;
+		id: string;
+	} | null = null;
+	const rememberRegistration = (info: unknown, saved = false) => {
+		registration = info ? { info, saved, auth_type, url, id } : null;
+	};
+	const matchingRegistration = (
+		client = registration,
+		method = auth_type,
+		endpoint = url,
+		serverId = id
+	) =>
+		client && client.auth_type === method && client.url === endpoint && client.id === serverId
+			? client
+			: null;
+
 	// The connector's image, shown in connector lists and the chat tool picker.
 	let profileImageUrl = '';
 	let profileImageInput: HTMLInputElement;
 	const profileImageTypes = ['image/png', 'image/jpeg', 'image/webp', 'image/gif'];
-	// Stored as a link to the uploaded file, like model profile images.
-	$: profileImageSrc = profileImageUrl
-		? profileImageUrl.startsWith('/')
-			? `${WEBUI_BASE_URL}${profileImageUrl}`
-			: profileImageUrl
-		: `${WEBUI_BASE_URL}/static/favicon.png`;
 
 	const profileImageHandler = async (event: Event) => {
 		const input = event.currentTarget as HTMLInputElement;
@@ -113,18 +134,65 @@
 		'bg-transparent outline-hidden placeholder:text-base-300 dark:placeholder:text-base-700';
 	const selectClass =
 		'bg-transparent pe-5 outline-hidden placeholder:text-base-300 dark:placeholder:text-base-700';
+	const directAuthTypes = ['none', 'bearer', 'session'];
 	const oauthAuthTypes = ['oauth_2.1', 'oauth_2.1_static', 'oauth_2.1_cimd'];
-	$: verifyLabel = oauthAuthTypes.includes(auth_type)
-		? $i18n.t('Check OAuth Discovery')
-		: $i18n.t('Verify Connection');
 	const verifySuccessMessage = () =>
 		oauthAuthTypes.includes(auth_type)
 			? $i18n.t('OAuth discovery successful')
 			: $i18n.t('Connection successful');
 
+	const updateGeneratedId = () => {
+		if (!registration && (!id || id === generatedId)) {
+			generatedId = slugify(name.trim());
+			id = generatedId;
+		}
+	};
+
 	const ensureConnectionId = () => {
 		if (type === 'mcp' && !edit && !id.trim()) {
 			id = slugify(name.trim()) || uuidv4();
+		}
+	};
+
+	const supportsAuthType = (value: string, serverType = type) =>
+		directAuthTypes.includes(value) ||
+		(!direct &&
+			(value === 'system_oauth' || (serverType === 'mcp' && oauthAuthTypes.includes(value))));
+
+	const validateAuthType = (value = auth_type, serverType = type) => {
+		if (supportsAuthType(value, serverType)) return true;
+		toast.error($i18n.t('Select an auth method'));
+		return false;
+	};
+
+	let registrationVersion = 0;
+	const changeAuthType = (value: string) => {
+		if (auth_type !== value) {
+			registrationVersion++;
+			registration = null;
+			auth_type = value;
+		}
+	};
+
+	const changeServerType = (value: string) => {
+		type = value;
+		if (!supportsAuthType(auth_type)) changeAuthType('');
+	};
+
+	const formatJsonSpec = () => {
+		try {
+			const parsed = JSON.parse(spec);
+			// The personal tool loader builds its tools from the OpenAPI paths object.
+			if (
+				direct &&
+				(!parsed?.paths || typeof parsed.paths !== 'object' || Array.isArray(parsed.paths))
+			) {
+				throw new Error('Invalid OpenAPI paths');
+			}
+			return JSON.stringify(parsed, null, 2);
+		} catch {
+			toast.error($i18n.t('Please enter a valid JSON spec'));
+			return null;
 		}
 	};
 
@@ -134,7 +202,7 @@
 			return;
 		}
 
-		if (!edit) {
+		if (!edit || !matchingRegistration()?.saved) {
 			toast.error($i18n.t('Please save the connection before authorizing OAuth'));
 			return;
 		}
@@ -183,10 +251,17 @@
 				: {})
 		};
 
+		const version = ++registrationVersion;
+		const isCurrent = () =>
+			version === registrationVersion &&
+			auth_type === formData.auth_type &&
+			url === formData.url &&
+			id === formData.client_id;
 		const res = await registerOAuthClient(localStorage.token, formData, 'mcp').catch((err) => {
+			if (!isCurrent()) return null;
 			// Some servers advertise registration but only accept their partners (Dropbox, Figma).
 			if (auth_type === 'oauth_2.1') {
-				auth_type = 'oauth_2.1_static';
+				changeAuthType('oauth_2.1_static');
 				toast.error(
 					$i18n.t(
 						"This server doesn't allow automatic registration. Enter your own Client ID and Client Secret."
@@ -200,19 +275,20 @@
 			return null;
 		});
 
-		if (res) {
+		if (res && isCurrent()) {
 			// $i18n.t('Please save the connection to persist the OAuth client information and do not change the ID');
 			toast.warning(
 				$i18n.t('Save the connection to keep the OAuth details. Keep the Connection ID unchanged.')
 			);
 			toast.success($i18n.t('Registration successful'));
 
-			console.debug('Registration successful', res);
-			oauthClientInfo = res?.oauth_client_info ?? null;
+			rememberRegistration(res.oauth_client_info);
 		}
 	};
 
 	const verifyHandler = async () => {
+		if (!validateAuthType()) return;
+
 		if (url === '') {
 			toast.error($i18n.t('Please enter a valid URL'));
 			return;
@@ -245,9 +321,15 @@
 		}
 
 		if (direct) {
+			if (spec_type === 'json') {
+				if (formatJsonSpec()) toast.success($i18n.t('Verified'));
+				return;
+			}
 			const res = await getToolServerData(
 				auth_type === 'bearer' ? key : auth_type === 'session' ? localStorage.token : null,
-				path.includes('://') ? path : `${url}${path.startsWith('/') ? '' : '/'}${path}`
+				path.includes('://')
+					? path
+					: `${url.replace(/\/$/, '')}${path.startsWith('/') ? '' : '/'}${path}`
 			).catch((err) => {
 				toast.error($i18n.t('Connection failed'));
 			});
@@ -298,7 +380,6 @@
 		const reader = new FileReader();
 		reader.onload = async (event) => {
 			const json = event.target.result;
-			console.log('importHandler', json);
 
 			try {
 				let data = JSON.parse(json);
@@ -311,14 +392,15 @@
 					data = data[0];
 				}
 
-				if (data.type) type = data.type;
+				if (!validateAuthType(data.auth_type ?? auth_type, data.type || type)) return;
+				if (!direct && data.type) type = data.type;
 				if (data.url) url = data.url;
 
 				if (data.spec_type) spec_type = data.spec_type;
 				if (data.spec) spec = data.spec;
 				if (data.path) path = data.path;
 
-				if (data.auth_type) auth_type = data.auth_type;
+				if (data.auth_type) changeAuthType(data.auth_type);
 				forwardCookies = data.forward_cookies ?? false;
 				if (data.headers) headers = JSON.stringify(data.headers, null, 2);
 				if (data.key) key = data.key;
@@ -388,7 +470,17 @@
 		saveAs(blob, `tool-server-${id || name || 'export'}.json`);
 	};
 
+	const canSave = () => {
+		if (!validateAuthType()) return false;
+		if (type === 'mcp' && oauthAuthTypes.includes(auth_type) && !matchingRegistration()) {
+			toast.error($i18n.t('Please register the OAuth client'));
+			return false;
+		}
+		return true;
+	};
+
 	const submitHandler = async () => {
+		if (!canSave()) return;
 		loading = true;
 		ensureConnectionId();
 
@@ -408,22 +500,14 @@
 			return;
 		}
 
-		if (type === 'mcp' && oauthAuthTypes.includes(auth_type) && !oauthClientInfo) {
-			toast.error($i18n.t('Please register the OAuth client'));
-			loading = false;
-			return;
-		}
-
 		// validate spec
 		if (spec_type === 'json') {
-			try {
-				const specJSON = JSON.parse(spec);
-				spec = JSON.stringify(specJSON, null, 2);
-			} catch (e) {
-				toast.error($i18n.t('Please enter a valid JSON spec'));
+			const formatted = formatJsonSpec();
+			if (!formatted) {
 				loading = false;
 				return;
 			}
+			spec = formatted;
 		}
 
 		if (headers) {
@@ -457,8 +541,13 @@
 				return;
 			}
 			profileImageUrl = `/api/v1/files/${uploaded.id}/content`;
+			if (!canSave()) {
+				loading = false;
+				return;
+			}
 		}
 
+		const oauthClientInfo = matchingRegistration()?.info;
 		const connection = {
 			type,
 			url,
@@ -505,7 +594,7 @@
 		show = false;
 
 		// reset form
-		type = 'mcp';
+		type = initialType();
 		url = '';
 
 		spec_type = 'url';
@@ -517,11 +606,12 @@
 		forwardCookies = false;
 
 		id = '';
+		generatedId = '';
 		name = '';
 		description = '';
 		profileImageUrl = '';
 
-		oauthClientInfo = null;
+		registration = null;
 		oauthClientId = '';
 		oauthClientSecret = '';
 		oauthServerUrl = '';
@@ -536,10 +626,10 @@
 	};
 
 	const init = async () => {
-		if (!connection) type = openapi ? 'openapi' : 'mcp';
+		registrationVersion++;
+		changeServerType(initialType());
 		forwardCookies = connection?.forward_cookies ?? false;
 		if (connection) {
-			type = connection?.type ?? 'openapi';
 			url = connection.url;
 
 			spec_type = connection?.spec_type ?? 'url';
@@ -547,6 +637,7 @@
 			path = connection?.path ?? 'openapi.json';
 
 			auth_type = connection?.auth_type ?? 'bearer';
+			if (!supportsAuthType(auth_type)) auth_type = '';
 			headers = connection?.headers ? JSON.stringify(connection.headers, null, 2) : '';
 
 			key = connection?.key ?? '';
@@ -555,7 +646,10 @@
 			name = connection.info?.name ?? '';
 			description = connection.info?.description ?? '';
 			profileImageUrl = connection.info?.profile_image_url ?? '';
-			oauthClientInfo = connection.info?.oauth_client_info ?? null;
+			rememberRegistration(
+				oauthAuthTypes.includes(auth_type) ? connection.info?.oauth_client_info : null,
+				true
+			);
 			oauthClientId = connection.info?.oauth_client_id ?? '';
 			oauthClientSecret = connection.info?.oauth_client_secret ?? '';
 			oauthServerUrl = connection.info?.oauth_server_url ?? '';
@@ -577,8 +671,23 @@
 		init();
 	}
 
-	$: if (show && type === 'mcp' && !edit && !oauthClientInfo && name) {
-		id = slugify(name.trim());
+	// init writes these fields indirectly, so derive the displayed state after it runs.
+	$: activeRegistration = matchingRegistration(registration, auth_type, url, id);
+	// Stored as a link to the uploaded file, like model profile images.
+	$: profileImageSrc = profileImageUrl
+		? profileImageUrl.startsWith('/')
+			? `${WEBUI_BASE_URL}${profileImageUrl}`
+			: profileImageUrl
+		: `${WEBUI_BASE_URL}/static/favicon.png`;
+	$: verifyLabel =
+		direct && spec_type === 'json'
+			? $i18n.t('Verify')
+			: oauthAuthTypes.includes(auth_type)
+				? $i18n.t('Check OAuth Discovery')
+				: $i18n.t('Verify Connection');
+
+	$: if (show && type === 'mcp' && !edit && name) {
+		updateGeneratedId();
 	}
 </script>
 
@@ -613,11 +722,6 @@
 						{$i18n.t('Export')}
 					</button>
 				</div>
-				<AccessButton
-					on:click={() => {
-						showAccessControlModal = true;
-					}}
-				/>
 				<button
 					class="self-center"
 					aria-label={$i18n.t('Close Configure Connection Modal')}
@@ -658,7 +762,7 @@
 									{#if !direct}
 										<button
 											on:click={() => {
-												type = ['', 'openapi'].includes(type) ? 'mcp' : 'openapi';
+												changeServerType(['', 'openapi'].includes(type) ? 'mcp' : 'openapi');
 											}}
 											type="button"
 											class=" text-xs text-gray-700 dark:text-gray-300"
@@ -842,17 +946,17 @@
 
 									{#if oauthAuthTypes.includes(auth_type)}
 										<div class="flex items-center gap-2">
-											{#if oauthClientInfo}
+											{#if activeRegistration}
 												<div class="flex flex-col justify-end items-center shrink-0">
 													<Tooltip
-														content={edit
+														content={edit && activeRegistration.saved
 															? $i18n.t('Authorize OAuth')
 															: $i18n.t('Please save the connection before authorizing OAuth')}
 													>
 														<button
 															class=" text-xs underline dark:text-base-500 dark:hover:text-base-200 text-base-700 hover:text-base-900 disabled:opacity-50 disabled:no-underline transition"
 															type="button"
-															disabled={!edit}
+															disabled={!edit || !activeRegistration.saved}
 															on:click={authorizeOAuthHandler}
 														>
 															{$i18n.t('Authorize OAuth')}
@@ -863,7 +967,7 @@
 
 											<div class="flex flex-col justify-end items-center shrink-0">
 												<Tooltip
-													content={oauthClientInfo
+													content={activeRegistration
 														? $i18n.t('Register Again')
 														: $i18n.t('Register Client')}
 												>
@@ -879,7 +983,7 @@
 												</Tooltip>
 											</div>
 
-											{#if !oauthClientInfo}
+											{#if !activeRegistration}
 												<div
 													class="text-xs font-normal px-1.5 rounded-md bg-yellow-500/20 text-yellow-700 dark:text-yellow-200"
 												>
@@ -901,8 +1005,12 @@
 										<select
 											id="select-bearer-or-session"
 											class={`w-full text-sm ${selectClass}`}
-											bind:value={auth_type}
+											value={auth_type}
+											on:change={(event) => changeAuthType(event.currentTarget.value)}
 										>
+											{#if !auth_type}
+												<option value="" disabled>{$i18n.t('Select an auth method')}</option>
+											{/if}
 											<option value="none">{$i18n.t('None')}</option>
 
 											<option value="bearer">{$i18n.t('Bearer')}</option>
@@ -913,6 +1021,7 @@
 												{#if type === 'mcp'}
 													<option value="oauth_2.1">{$i18n.t('OAuth 2.1')}</option>
 													<option value="oauth_2.1_static">{$i18n.t('OAuth 2.1 (Static)')}</option>
+													<option value="oauth_2.1_cimd">{$i18n.t('OAuth 2.1 (CIMD)')}</option>
 												{/if}
 											{/if}
 										</select>
@@ -1172,23 +1281,6 @@
 
 						{#if !direct}
 							<hr class=" border-gray-100/50 dark:border-gray-700/10 my-2.5 w-full" />
-
-							<div class="flex flex-col w-full mt-2">
-								<label for="function-name-filter-list" class={`mb-1 text-xs text-gray-500`}
-									>{$i18n.t('Function Name Filter List')}</label
-								>
-
-								<div class="flex-1">
-									<input
-										id="function-name-filter-list"
-										class={`w-full text-sm ${inputClass}`}
-										type="text"
-										bind:value={functionNameFilterList}
-										placeholder={$i18n.t('Enter function name filter list (e.g. func1, !func2)')}
-										autocomplete="off"
-									/>
-								</div>
-							</div>
 
 							<div class="flex flex-col w-full mt-2">
 								<label for="function-name-filter-list" class={`mb-0.5 text-xs text-base-500`}

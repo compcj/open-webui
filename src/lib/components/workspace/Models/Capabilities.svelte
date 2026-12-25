@@ -178,6 +178,6 @@
 	{/if}
 
 	{#if capabilities.builtin_tools}
-		<BuiltinTools bind:builtinTools {capabilities} {disabled} />
+		<BuiltinTools bind:builtinTools capabilities={effectiveCapabilities} {disabled} />
 	{/if}
 </div>

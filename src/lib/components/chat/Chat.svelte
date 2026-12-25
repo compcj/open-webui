@@ -248,7 +248,8 @@
 		isMachineRef,
 		machineEventName,
 		machineIdOf,
-		metaMachineIdOf
+		metaMachineIdOf,
+		preferredMachineId
 	} from '$lib/utils/machines';
 
 	export let chatIdProp = '';
@@ -4538,7 +4539,9 @@
 		await chatId.set('');
 		if (!machineIdOf(destinationFolder?.data)) {
 			selectedMachineId.set(
-				$config?.features?.enable_tool_servers ? (localStorage.selectedMachineId ?? null) : null
+				$config?.features?.enable_tool_servers
+					? preferredMachineId(localStorage, isMachineAvailable)
+					: null
 			);
 		}
 		if (preserveTabs) {

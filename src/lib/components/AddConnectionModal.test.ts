@@ -116,7 +116,7 @@ describe('administrator connection modal requests', () => {
 		expect(modal.state().verifying).toBe(false);
 		expect(modal.toast.error).toHaveBeenCalledWith('Request failed');
 	});
-	it.each(['none', 'bearer', 'session', 'system_oauth'])(
+	it.each(['none', 'bearer', 'session', 'system_oauth', 'aws_sigv4'])(
 		'preserves custom URL, key and explicit %s gateway auth when switching away from native',
 		async (auth_type) => {
 			const modal = setup({

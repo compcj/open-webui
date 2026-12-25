@@ -5,10 +5,68 @@ import { transpileModule, ScriptTarget } from 'typescript';
 import { describe, expect, it, vi } from 'vitest';
 import { changedUiSettings, applyUiSettingsPatch } from '$lib/utils/ui-settings';
 import { createToolFeatureSaveQueue } from '$lib/utils/tool-feature-preferences';
+import { buildSettingsSearchIndex, searchSettingsTabs } from '$lib/utils/settings-search';
+import { parseSettingsPath, settingsPath } from '$lib/utils/settings-routes';
+
 const source = readFileSync(new URL('./SettingsModal.svelte', import.meta.url), 'utf8');
-const declarations: any[] = parse(source).instance!.content.body.flatMap(
-	(node: any) => node.declarations ?? []
-);
+const script = parse(source).instance!.content.body;
+const declarations: any[] = script.flatMap((node: any) => node.declarations ?? []);
+
+describe('settings navigation', () => {
+	// Use the modal's complete tab lists, including tabs hidden by default.
+	const readSetting = (name: string) => {
+		const assignment = script.find(
+			(node: any) => node.body?.expression?.left?.name === name
+		) as any;
+		const { start, end } = assignment.body.expression.right;
+		return new Function('$i18n', `return (${source.slice(start, end)})`)({
+			t: (key: string) => key
+		});
+	};
+
+	it('restores every personal and admin tab from its own URL', () => {
+		const tabs = [...readSetting('allSettings'), ...readSetting('adminSettings')];
+		for (const { id } of tabs) {
+			expect(parseSettingsPath(settingsPath(id))).toEqual({ tab: id });
+		}
+	});
+
+	it.each(['en-US', 'zh-CN'])(
+		'finds the restored controls in the correct admin tab (%s)',
+		(locale) => {
+			const read = (code: string) =>
+				JSON.parse(
+					readFileSync(
+						new URL(`../../i18n/locales/${code}/translation.json`, import.meta.url),
+						'utf8'
+					)
+				);
+			const labels = read(locale);
+			const index = buildSettingsSearchIndex(
+				readSetting('adminSettings'),
+				read('en-US'),
+				{ t: ((key: string) => labels[key]) as any },
+				{ user: { role: 'admin' }, config: {} }
+			);
+			for (const [setting, tab] of [
+				['connections.directConnections', 'connections'],
+				['connections.directIntegrations', 'integrations'],
+				['connections.cacheBaseModelList', 'models'],
+				['interface.toolPermissionsAutoReviewer', 'features']
+			]) {
+				const label = labels[`settings.admin.${setting}.label`];
+				expect(label).toBeTruthy();
+				expect(searchSettingsTabs(index, label)).toContain(`admin:${tab}`);
+			}
+		}
+	);
+
+	it('keeps personal connections and tools together under Personal', () => {
+		const groups = readSetting('personalSettingGroups');
+		expect(groups).toMatchObject({ connections: 'Personal', tools: 'Personal' });
+	});
+});
+
 const declaration = declarations.find((node: any) => node.id?.name === 'saveSettings');
 const pendingDeclaration = declarations.find((node: any) => node.id?.name === 'pendingUiSettings');
 const setup = (initial: Record<string, unknown> = {}) => {

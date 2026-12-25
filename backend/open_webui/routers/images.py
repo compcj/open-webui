@@ -710,6 +710,7 @@ async def image_generations(
     connection, model = await resolve_image_model(
         request, user, 'image_generation', form_data.model, strict=strict, engine_id=form_data.engine_id
     )
+    set_audit_model(get_image_model_ref(connection['id'], model))
     connection_config = connection.get('config') or {}
     connection_size = connection_config.get('size') or ''
     connection_steps = connection_config.get('steps')
@@ -1043,6 +1044,7 @@ async def image_edits(
     connection, model = await resolve_image_model(
         request, user, 'image_edit', form_data.model, strict=strict, engine_id=form_data.engine_id
     )
+    set_audit_model(get_image_model_ref(connection['id'], model))
     connection_config = connection.get('config') or {}
     connection_size = connection_config.get('edit_size') or ''
     provider_config = SimpleNamespace(

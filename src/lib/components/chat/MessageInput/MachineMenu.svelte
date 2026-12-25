@@ -206,6 +206,7 @@
 	$: selectedSystemMachine = systemMachines.find(
 		(t) => !!$selectedMachineId && t.id === $selectedMachineId
 	);
+	$: selectedDirectMachine = directTerminals.find((t) => t.url === $selectedMachineId);
 	$: folderTarget = resolveMachineTarget($selectedMachineId, systemMachines, '', {
 		chatId: $activeChatId || null,
 		modelId: modelId
@@ -213,7 +214,8 @@
 	$: selectedDevice = !!selectedSystemMachine && isDevice(selectedSystemMachine);
 
 	$: selectedLabel =
-		directTerminals.find((t) => t.url === $selectedMachineId)?.name ||
+		selectedDirectMachine?.name ||
+		(selectedDirectMachine && $i18n.t('Machine')) ||
 		selectedSystemMachine?.name ||
 		selectedSystemMachine?.id ||
 		($selectedMachineId ? $i18n.t('Unavailable terminal') : $i18n.t('Terminal'));
@@ -283,7 +285,7 @@
 </script>
 
 {#snippet menuItems()}
-	{#if $selectedMachineId && !selectedSystemMachine}
+	{#if $selectedMachineId && !selectedSystemMachine && !selectedDirectMachine}
 		<button
 			type="button"
 			role="menuitemradio"
@@ -326,7 +328,7 @@
 					</a>
 				</Tooltip>
 			{/if}
-			{#if !section.devices}
+			{#if !section.devices && !section.direct}
 				<div class="flex items-center gap-0.5">
 					{#if writable.length && !locked}
 						<Tooltip content={$i18n.t('New machine')} placement="top">

@@ -653,6 +653,7 @@
 												{#if !direct}
 													<option value="system_oauth">{$i18n.t('OAuth')}</option>
 													<option value="microsoft_entra_id">{$i18n.t('Entra ID')}</option>
+													<option value="aws_sigv4">{$i18n.t('AWS SigV4')}</option>
 												{/if}
 											{/if}
 										</select>

@@ -1,7 +1,54 @@
 import { readFileSync } from 'node:fs';
 import { parse } from 'svelte/compiler';
+import { render } from 'svelte/server';
+import { writable } from 'svelte/store';
 import { ScriptTarget, transpileModule } from 'typescript';
 import { describe, expect, it, vi } from 'vitest';
+import MachineMenu from './MachineMenu.svelte';
+
+vi.mock('$lib/stores', async () => {
+	const { writable } = await import('svelte/store');
+	return {
+		config: writable({ features: { enable_direct_integrations: true, enable_tether: true } }),
+		user: writable({ role: 'admin' }),
+		settings: writable({ terminalServers: [{ url: 'https://mine.test', name: 'Laptop' }] }),
+		machines: writable([
+			{ id: 'server', name: 'Server' },
+			{ id: 'tether:pc', name: 'PC' }
+		])
+	};
+});
+vi.mock('$lib/components/chat/context', () => ({
+	getChatContext: () => ({ chatId: writable('chat'), temporary: writable(false) })
+}));
+vi.mock('$lib/apis/machines', () => ({
+	templatesApi: async () => [],
+	resolveMachineTarget: () => null
+}));
+vi.mock('$lib/apis', () => ({}));
+vi.mock('$lib/components/common/ConfirmDialog.svelte', () => ({ default: () => {} }));
+vi.mock('../UserMachinesModal.svelte', () => ({ default: () => {} }));
+vi.mock('../MachineSystemInfoModal.svelte', () => ({ default: () => {} }));
+vi.mock('../MachineFilesModal.svelte', () => ({ default: () => {} }));
+vi.mock('../MachineSessionsModal.svelte', () => ({ default: () => {} }));
+vi.mock('./WorkingDirectoryMenu.svelte', () => ({ default: () => {} }));
+vi.mock('./MachineItemMenu.svelte', () => ({ default: () => {} }));
+
+describe('machine menu', () => {
+	it.each(['https://mine.test', 'server', 'tether:pc', 'missing'])(
+		'renders one checked row for %s and one system settings button',
+		(id) => {
+			const html = render(MachineMenu, {
+				props: { selectedMachineId: writable<string | null>(id), inMenu: true, tab: 'terminal' },
+				context: new Map([['i18n', writable({ t: (key: string) => key })]])
+			}).body;
+			expect(html.match(/aria-checked="true"/g)).toHaveLength(1);
+			expect(html.match(/aria-label="Settings"/g)).toHaveLength(1);
+			expect(html.match(/Laptop/g)).toHaveLength(1);
+			expect(html.includes('Unavailable terminal')).toBe(id === 'missing');
+		}
+	);
+});
 
 const source = readFileSync(new URL('./MachineMenu.svelte', import.meta.url), 'utf8');
 type Declaration = { id: { name: string }; start: number; end: number };

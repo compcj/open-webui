@@ -36,14 +36,10 @@
 	const i18n: any = getContext('i18n');
 
 	import { getConnectionsConfig, setConnectionsConfig } from '$lib/apis/configs';
-	import Tooltip from '$lib/components/common/Tooltip.svelte';
-	import ArrowPath from '$lib/components/icons/ArrowPath.svelte';
 	let connectionsConfig: any = null;
-	let modelListRefreshing = false;
 	const updateConnectionsHandler = async () => {
 		const res = await setConnectionsConfig(localStorage.token, {
-			ENABLE_DIRECT_CONNECTIONS: connectionsConfig.ENABLE_DIRECT_CONNECTIONS,
-			ENABLE_BASE_MODELS_CACHE: connectionsConfig.ENABLE_BASE_MODELS_CACHE
+			ENABLE_DIRECT_CONNECTIONS: connectionsConfig.ENABLE_DIRECT_CONNECTIONS
 		}).catch((error) => {
 			toast.error(`${error}`);
 		});
@@ -52,19 +48,6 @@
 			toast.success($i18n.t('Connections settings updated'));
 			await models.set(await getModels());
 			await config.set(await getBackendConfig());
-		}
-	};
-
-	const refreshModelListHandler = async () => {
-		modelListRefreshing = true;
-
-		try {
-			await models.set(await getModels());
-			toast.success($i18n.t('Model list refreshed'));
-		} catch (error) {
-			toast.error(`${error}`);
-		} finally {
-			modelListRefreshing = false;
 		}
 	};
 
@@ -559,41 +542,7 @@
 							ariaLabelledbyId={labelId}
 						/>
 					</AdminSettingRow>
-
-					<AdminSettingRow
-						label={$i18n.t('settings.admin.connections.cacheBaseModelList.label')}
-						description={$i18n.t('settings.admin.connections.cacheBaseModelList.description')}
-						let:labelId
-					>
-						<div class="flex items-center gap-1.5">
-							{#if connectionsConfig.ENABLE_BASE_MODELS_CACHE}
-								<Tooltip content={$i18n.t('settings.admin.connections.refreshModels.label')}>
-									<button
-										class="flex size-6 items-center justify-center rounded-lg text-gray-400 transition-colors hover:bg-black/5 hover:text-gray-700 disabled:cursor-not-allowed disabled:opacity-50 dark:text-gray-600 dark:hover:bg-white/5 dark:hover:text-gray-300"
-										type="button"
-										disabled={modelListRefreshing}
-										on:click={refreshModelListHandler}
-										aria-label={$i18n.t('settings.admin.connections.refreshModels.label')}
-									>
-										{#if modelListRefreshing}
-											<Spinner className="size-3.5" />
-										{:else}
-											<ArrowPath className="size-4" />
-										{/if}
-									</button>
-								</Tooltip>
-							{/if}
-
-							<Switch
-								bind:state={connectionsConfig.ENABLE_BASE_MODELS_CACHE}
-								on:change={async () => {
-									updateConnectionsHandler();
-								}}
-								ariaLabelledbyId={labelId}
-							/>
-						</div></AdminSettingRow
-					></AdminSettingSection
-				>
+				</AdminSettingSection>
 			{/if}
 		{:else}
 			<div class="flex h-full justify-center">

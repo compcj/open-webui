@@ -2,6 +2,8 @@
 const SETTINGS_SLUGS: Record<string, string> = {
 	general: 'preferences',
 	shortcuts: 'keyboard',
+	connections: 'connections',
+	tools: 'tools',
 	audio: 'audio',
 	account: 'profile',
 	personalization: 'personalization',

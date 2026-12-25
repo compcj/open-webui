@@ -68,6 +68,7 @@
 	import Spinner from '$lib/components/common/Spinner.svelte';
 	import { loadKeybindings, matchKeybinding, Shortcut } from '$lib/shortcuts';
 	import { canUseTemporaryChats } from '$lib/utils/settings-access';
+	import { restoreMachineId } from '$lib/utils/machines';
 	import { parseSettingsPath, settingsPath } from '$lib/utils/settings-routes';
 
 	const i18n = getContext('i18n');
@@ -119,20 +120,17 @@
 		}
 	};
 
-	const setUserSettings = async (cb?: () => Promise<void>) => {
-		const userSettings = await getUserSettings(localStorage.token);
+	const setUserSettings = async (actor: string, token: string) => {
+		const userSettings = await getUserSettings(token);
+		if (actor !== $user?.id || token !== localStorage.token) return false;
 
-		if (userSettings?.ui) {
-			settings.set(userSettings.ui);
-		}
+		settings.set(userSettings?.ui ?? {});
 		loadKeybindings(userSettings?.keybindings);
 
 		setTextScale($settings?.textScale ?? 1);
 		setAppFontFamily($settings?.fontFamily ?? null);
 
-		if (cb) {
-			await cb();
-		}
+		return true;
 	};
 
 	const setModels = async () => {
@@ -171,14 +169,16 @@
 			return;
 		const allowed = enabled && canLoadPersonalIntegrations();
 		toolServers.set(allowed ? tools : []);
-		machines.set([
+		const available = [
 			...system.map((terminal) => ({
 				...terminal,
 				url: `${WEBUI_API_BASE_URL}/machines/${encodeURIComponent(terminal.id)}`,
 				key: token
 			})),
 			...(allowed ? personal : [])
-		]);
+		];
+		machines.set(available);
+		return available;
 	};
 
 	const setBanners = async () => {
@@ -396,7 +396,6 @@
 		void refreshActiveFolders(localStorage.token);
 		const lists = Promise.all([
 			setTools().catch((e) => console.error('Failed to load tools:', e)),
-			refreshMachines().catch((e) => console.error('Failed to load machines:', e)),
 			// The chat needs these to apply a model's defaults; without them here it
 			// fetches them one after the other during set-up.
 			getFunctions(localStorage.token)
@@ -411,13 +410,21 @@
 			// Loaded, with nothing to list: null would mean the list is still on its way.
 			return [];
 		});
+		const actor = $user.id;
+		const token = localStorage.token;
 		try {
-			await setUserSettings();
+			if (!(await setUserSettings(actor, token))) return;
 		} catch (e) {
 			console.error('Failed to load user settings:', e);
 			toast.error($i18n.t('Failed to load Interface settings'));
 			return;
 		}
+
+		// Personal machines depend on this account's settings.
+		const machineList = refreshMachines().catch((e) => {
+			console.error('Failed to load machines:', e);
+			return [];
+		});
 
 		const setupKeyboardShortcuts = () => {
 			document.addEventListener('keydown', async (event) => {
@@ -568,16 +575,21 @@
 
 		await tick();
 
+		// Chat reads the selection on mount. Only a pending upgrade needs to wait for discovery.
+		const migrating =
+			localStorage.selectedTerminalId && localStorage.selectedMachineId === undefined;
+		const available = migrating
+			? ((await machineList) ?? [])
+			: canLoadPersonalIntegrations()
+				? ($settings.terminalServers ?? []).filter((server) => server.enabled)
+				: [];
+		if (actor !== $user?.id || token !== localStorage.token) return;
+		selectedMachineId.set(
+			$config?.features?.enable_tool_servers ? restoreMachineId(localStorage, available) : null
+		);
 		loaded = true;
 
-		await lists;
-		// selectedMachineId is the former key.
-		const storedMachineId = localStorage.selectedMachineId ?? localStorage.selectedMachineId;
-		delete localStorage.selectedMachineId;
-		if (storedMachineId) localStorage.selectedMachineId = storedMachineId;
-		selectedMachineId.set(
-			$config?.features?.enable_tool_servers ? (storedMachineId ?? null) : null
-		);
+		await Promise.all([lists, machineList]);
 
 		// Set last: the chat sets itself up once the model list is in, and that set-up
 		// reads tools, machines and the selected machine as well.

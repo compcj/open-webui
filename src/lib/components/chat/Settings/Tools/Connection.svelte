@@ -47,7 +47,7 @@
 					: ''}"
 			>
 				<Tooltip
-					content={connection?.type === 'mcp'
+					content={!direct && connection?.type === 'mcp'
 						? $i18n.t('settings.admin.integrations.mcp.label')
 						: direct
 							? $i18n.t('settings.personal.tools.openApi.label')

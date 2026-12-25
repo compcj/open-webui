@@ -1558,7 +1558,7 @@
 										<div
 											class="grid min-w-0 grid-cols-[7rem_minmax(0,1fr)] items-center gap-2 sm:grid-cols-[8rem_minmax(0,1fr)]"
 										>
-											<div class="text-xs font-normal text-gray-600 dark:text-gray-400">
+											<div class="text-xs font-normal text-base-600 dark:text-base-400">
 												<ModelSettingsLabel
 													label={$i18n.t('Base Model (From)')}
 													description={$i18n.t(
@@ -1573,7 +1573,7 @@
 													placeholder={$i18n.t('Select a base model')}
 													searchPlaceholder={$i18n.t('Search a model')}
 													items={getBaseModelItems($baseModels)}
-													triggerClassName="text-xs font-normal text-gray-900 dark:text-gray-100"
+													triggerClassName="text-xs font-normal text-base-900 dark:text-base-100"
 													selectionOnly
 													{includeHidden}
 													bind:value={info.base_model_id}
@@ -1582,64 +1582,34 @@
 										</div>
 									{/if}
 
-									<div class="flex min-w-0 flex-col gap-2">
-										{#if preset}
-											<div
-												class="grid min-w-0 grid-cols-[7rem_minmax(0,1fr)] items-center gap-2 sm:grid-cols-[8rem_minmax(0,1fr)]"
-											>
-												<div class="text-xs font-normal text-base-600 dark:text-base-400">
-													<ModelSettingsLabel
-														label={$i18n.t('Base Model (From)')}
-														description={$i18n.t(
-															'Choose the underlying model that generates responses for this custom model.'
-														)}
-													/>
-												</div>
-
-												<div class="min-w-0">
-													<ModelSelector
-														id="workspace-base-model"
-														placeholder={$i18n.t('Select a base model')}
-														searchPlaceholder={$i18n.t('Search a model')}
-														items={getBaseModelItems($baseModels)}
-														triggerClassName="text-xs font-normal text-base-900 dark:text-base-100"
-														selectionOnly
-														{includeHidden}
-														bind:value={info.base_model_id}
-													/>
-												</div>
-											</div>
-										{/if}
-
-										<div
-											class="grid min-w-0 grid-cols-[7rem_minmax(0,1fr)] items-start gap-2 sm:grid-cols-[8rem_minmax(0,1fr)]"
-										>
-											<div class="pt-1 text-xs font-normal text-base-600 dark:text-base-400">
-												<ModelSettingsLabel
-													label={$i18n.t('Tags')}
-													description={$i18n.t(
-														'Add tags to organize models and make them easier to find.'
-													)}
-												/>
-											</div>
-											<div class="min-w-0">
-												<Tags
-													tags={info?.meta?.tags ?? []}
-													{suggestionTags}
-													on:delete={(e) => {
-														const tagName = e.detail;
-														info.meta.tags = info.meta.tags.filter((tag) => tag.name !== tagName);
-													}}
-													on:add={(e) => {
-														const tagName = e.detail;
-														if (!(info?.meta?.tags ?? null)) {
-															info.meta.tags = [{ name: tagName }];
-														} else {
-															info.meta.tags = [...info.meta.tags, { name: tagName }];
-														}
-													}}
-												/>
-											</div>
+									<div
+										class="grid min-w-0 grid-cols-[7rem_minmax(0,1fr)] items-start gap-2 sm:grid-cols-[8rem_minmax(0,1fr)]"
+									>
+										<div class="pt-1 text-xs font-normal text-base-600 dark:text-base-400">
+											<ModelSettingsLabel
+												label={$i18n.t('Tags')}
+												description={$i18n.t(
+													'Add tags to organize models and make them easier to find.'
+												)}
+											/>
+										</div>
+										<div class="min-w-0">
+											<Tags
+												tags={info?.meta?.tags ?? []}
+												{suggestionTags}
+												on:delete={(e) => {
+													const tagName = e.detail;
+													info.meta.tags = info.meta.tags.filter((tag) => tag.name !== tagName);
+												}}
+												on:add={(e) => {
+													const tagName = e.detail;
+													if (!(info?.meta?.tags ?? null)) {
+														info.meta.tags = [{ name: tagName }];
+													} else {
+														info.meta.tags = [...info.meta.tags, { name: tagName }];
+													}
+												}}
+											/>
 										</div>
 									</div>
 								</div>
@@ -1950,48 +1920,25 @@
 											filters={($functions ?? []).filter((func) => func.type === 'filter')}
 											disabled={readOnly}
 										/>
-										{#if $config?.features?.enable_subagents && capabilities.builtin_tools && builtinTools.subagents !== false && $visibleControls['model_editor.tools.subagents']}
-											<ModelSettingsSection
-												label={$i18n.t('settings.admin.models.builtinTools.subagents.label')}
-												description={$i18n.t(
-													'Models this model can delegate to. Users must have access to them. Leave empty to use the current model.'
-												)}
-												summary={subagents.model_ids
-													.map((id) => $baseModels.find((model) => model.id === id)?.name || id)
-													.join(', ') || $i18n.t('Current Model')}
-											>
-												<TypeaheadSelector
-													id="model-subagents"
-													label={$i18n.t('Models')}
-													items={($baseModels ?? [])
-														.filter((model) => !('owner_id' in model && model.owner_id))
-														.map((model) => ({
-															id: model.id,
-															name: model.name,
-															meta: { description: model.info?.meta?.description ?? undefined }
-														}))}
-													selectedIds={subagents.model_ids}
-													disabled={readOnly}
-													placeholder={$i18n.t('Search Models')}
-													emptyLabel={$i18n.t('No models found')}
-													variant="dropdown"
-													on:select={(e) => {
-														subagents.model_ids = subagents.model_ids.includes(e.detail.id)
-															? subagents.model_ids.filter((id) => id !== e.detail.id)
-															: [...subagents.model_ids, e.detail.id];
-													}}
-													on:enableall={(e) => {
-														subagents.model_ids = [
-															...new Set([
-																...subagents.model_ids,
-																...e.detail.map((model) => model.id)
-															])
-														];
-													}}
-													on:clear={() => (subagents.model_ids = [])}
-												/>
-											</ModelSettingsSection>
-										{/if}
+									{/if}
+									{#if ($functions ?? []).some((func) => func.type === 'action')}
+										<ActionsSelector
+											bind:selectedActionIds={actionIds}
+											actions={($functions ?? []).filter((func) => func.type === 'action')}
+											disabled={readOnly}
+										/>
+									{/if}
+								</div>
+								<div class="space-y-0.5">
+									<Capabilities
+										bind:capabilities
+										functionCalling={params.function_calling ?? defaultFunctionCalling}
+										bind:defaultFeatureIds
+										bind:builtinTools
+										disabled={readOnly}
+									/>
+									<!-- $i18n.t('Models this model can delegate to. Users must have access to them. Leave empty to use the current model.') -->
+									{#if $config?.features?.enable_subagents && capabilities.builtin_tools && builtinTools.subagents !== false && $visibleControls['model_editor.tools.subagents']}
 										<ModelSettingsSection
 											label={$i18n.t('settings.admin.models.builtinTools.subagents.label')}
 											description={$i18n.t(

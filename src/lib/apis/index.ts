@@ -684,7 +684,7 @@ export const getPersonalTerminalServers = async (servers: PersonalToolServer[]) 
 					}
 				]);
 				return data && !data.error
-					? { ...data, key: server.key ?? '', config: server.config ?? {} }
+					? { ...data, url: server.url, key: server.key ?? '', config: server.config ?? {} }
 					: null;
 			})
 	);

@@ -123,6 +123,8 @@
 		general: $i18n.t('Personal'),
 		audio: $i18n.t('Personal'),
 		shortcuts: $i18n.t('Personal'),
+		connections: $i18n.t('Personal'),
+		tools: $i18n.t('Personal'),
 		account: $i18n.t('Personal'),
 		personalization: $i18n.t('Personal'),
 		notifications: $i18n.t('Personal'),
@@ -419,6 +421,7 @@
 			titleKey: 'settings.admin.connections.title',
 			title: $i18n.t('settings.admin.connections.title'),
 			searchPrefixes: [
+				'settings.admin.connections.directConnections.',
 				'settings.admin.connections.openaiApi.',
 				'settings.admin.connections.ollamaApi.',
 				// $i18n.t('settings.admin.connections.manageOpenaiApiConnections.label')
@@ -448,7 +451,11 @@
 			id: 'admin:integrations',
 			titleKey: 'settings.admin.integrations.title',
 			title: $i18n.t('settings.admin.integrations.title'),
-			searchPrefixes: ['settings.admin.integrations.', 'settings.admin.general.apps.']
+			searchPrefixes: [
+				'settings.admin.integrations.',
+				'settings.admin.connections.directIntegrations.',
+				'settings.admin.general.apps.'
+			]
 		},
 		{
 			id: 'admin:documents',
@@ -974,19 +981,6 @@
 										<span>{$i18n.t('settings.personal.tools.title')}</span>
 									</button>
 								{/if}
-							{:else if tabId === 'personalization'}
-								<button
-									role="tab"
-									aria-controls="tab-personalization"
-									aria-selected={selectedTab === 'personalization'}
-									class={tabButtonClass(selectedTab === 'personalization')}
-									on:click={() => {
-										selectTab('personalization');
-									}}
-								>
-									<Face className="size-3.5" strokeWidth="2" />
-									<span>{$i18n.t('settings.personal.personalization.title')}</span>
-								</button>
 							{:else if tabId === 'audio'}
 								<button
 									role="tab"

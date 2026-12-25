@@ -723,7 +723,9 @@
 	let showAdvanced = false;
 
 	const updateConnectionsHandler = async () => {
-		const res = await setConnectionsConfig(localStorage.token, connectionsConfig).catch((error) => {
+		const res = await setConnectionsConfig(localStorage.token, {
+			ENABLE_BASE_MODELS_CACHE: connectionsConfig.ENABLE_BASE_MODELS_CACHE
+		}).catch((error) => {
 			toast.error(`${error}`);
 		});
 
