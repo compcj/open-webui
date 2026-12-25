@@ -3,6 +3,11 @@
 import json
 
 
+def should_flatten_tool_images(model: dict) -> bool:
+    # Browser-direct descriptors do not select a native server protocol.
+    return bool(model.get('direct')) or model.get('native_tool_images') is not True
+
+
 def get_image_tool_result_files(tool_name, tool_result, tool_type) -> list[dict]:
     if tool_type != 'builtin' or tool_name not in {'generate_image', 'edit_image'}:
         return []

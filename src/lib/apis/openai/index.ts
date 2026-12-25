@@ -1,4 +1,5 @@
 import { OPENAI_API_BASE_URL, WEBUI_API_BASE_URL, WEBUI_BASE_URL } from '$lib/constants';
+import { isNativeConnectionProtocol } from '$lib/utils/connection-protocol';
 
 export const getErrorMessage = (err: any, fallback = 'Server connection failed') => {
 	if (Array.isArray(err)) return fallback;
@@ -383,7 +384,9 @@ export const verifyOpenAIConnection = async (
 				return res.json();
 			})
 			.catch((err) => {
-				error = `OpenAI: ${err?.error?.message ?? 'Network Problem'}`;
+				error = isNativeConnectionProtocol(config?.api_type)
+					? getErrorMessage(err, 'Network Problem')
+					: `OpenAI: ${err?.error?.message ?? 'Network Problem'}`;
 				return [];
 			});
 

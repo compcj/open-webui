@@ -47,6 +47,13 @@ Existing bearer, none, session and OAuth authentication, custom headers, cookie 
 UA/session identity controls remain available. Model discovery follows native pagination; manual
 model IDs remain usable when discovery is unavailable or incomplete.
 
+原生连接请填写最终基础地址。模型发现、生成和 Anthropic 计数请求不跟随重定向。
+网关查询参数会保留，分页参数和 Gemini 的 `alt` 由客户端按操作设置。
+
+Use the gateway's final base URL. Native discovery, generation and Anthropic token counting reject
+redirects to keep authentication headers on the configured endpoint. Gateway query parameters are
+retained. Discovery replaces pagination parameters and Gemini generation manages `alt` for streaming.
+
 ### 分协议操作 / Per-protocol steps
 
 先在管理员连接页新增或编辑连接，再按以下步骤配置并保存。URL 填基础地址，不附加表中的消息端点。
@@ -127,6 +134,29 @@ For models supporting them, Anthropic also accepts adaptive `thinking` and `outp
 custom parameters. Absent output limits default to 4096; explicit `max_tokens` or an existing output
 control wins before final budgeting. Thinking budgets must satisfy provider output constraints.
 
+通用 `reasoning_effort` 会映射为 Anthropic 的 `output_config.effort` 或 Gemini 的
+`thinkingLevel`。显式原生配置优先。Gemini 不可同时指定 `thinkingBudget` 和 `thinkingLevel`。
+
+For supported levels, `reasoning_effort` sets Anthropic `output_config.effort` or Gemini
+`generationConfig.thinkingConfig.thinkingLevel`. Explicit native values take priority. A Gemini
+`thinkingBudget` suppresses the automatic level. Specifying both budget and level is invalid.
+For manual Anthropic thinking, use at least 1,024 tokens and stay below `max_tokens`.
+Check the chosen model's [Claude thinking options](https://platform.claude.com/docs/en/build-with-claude/extended-thinking)
+or [Gemini generation settings](https://ai.google.dev/api/generate-content) before enabling them.
+
+### 结构化输出 / Structured output
+
+两种原生连接都支持 `response_format.type=json_schema`。Anthropic 要求明确列出对象字段，
+不支持通用 `json_object`。转换后的输出和严格工具 Schema 会补齐缺失的 `additionalProperties: false`。
+
+Use `response_format.type=json_schema` and put the schema in `response_format.json_schema.schema`.
+Gemini supports both JSON Schema and `json_object`. Anthropic requires named properties. WebUI fills
+in missing `additionalProperties: false` on object schemas for translated Claude output and strict
+tools. Explicit open-ended objects and generic `json_object` requests produce an error. An explicit
+native `output_config.format` takes precedence. For supported keywords, see
+[Claude's schema rules](https://platform.claude.com/docs/en/build-with-claude/structured-outputs/schema-rules)
+and the [Anthropic Python SDK schema conversion](https://github.com/anthropics/anthropic-sdk-python/blob/main/src/anthropic/lib/_parse/_transform.py).
+
 原生协议仅适用于管理员服务端连接，不新增个人浏览器直连、Vertex、Bedrock、原生搜索、缓存管理、
 音频、嵌入或图片生成端点。原生协议不能与 Azure 模式组合；不支持的端点会明确报错。
 
@@ -144,6 +174,23 @@ Optional `reasoning_details` retains exact native blocks/parts and signatures bo
 connection, model and original content. Replay requires a validated match. Required lost/edited
 signatures produce explicit errors without rerunning completed tools. Display reasoning text cannot
 replace signed content; switching connections or models does not make old signatures reusable.
+
+文本和思考内容即时显示。工具批次仅在 Anthropic 返回 `tool_use` 并结束消息，或 Gemini 返回
+`STOP` 且响应完整后才交付。截断、过滤或格式错误的批次不会执行。工具图片保留在对应结果内。
+
+Text and visible reasoning stream as they arrive. WebUI releases a tool batch only after validating
+the whole response. Anthropic requires `tool_use` and, for streams, `message_stop`. Gemini requires
+`STOP` and a complete response. Truncated, filtered or malformed batches fail without running any
+calls. Images stay with their tool results. Reused call IDs across rounds get distinct local IDs.
+Replay restores the original provider IDs and signed parts. Usage updates are cumulative.
+
+See [Anthropic streaming events](https://platform.claude.com/docs/en/build-with-claude/streaming),
+the [Anthropic SDK stream accumulator](https://github.com/anthropics/anthropic-sdk-python/blob/main/src/anthropic/lib/streaming/_messages.py)
+and [Google Gen AI SDK chat history](https://github.com/googleapis/python-genai/blob/main/google/genai/chats.py).
+Google's [v1beta discovery document](https://generativelanguage.googleapis.com/$discovery/rest?version=v1beta)
+lists the request fields and methods. The Vercel AI SDK documents
+[preserving Gemini signatures on empty trailing parts](https://ai-sdk.dev/providers/ai-sdk-providers/google)
+and distinguishes [Claude tool use, output limits and refusals](https://github.com/vercel/ai/blob/main/packages/anthropic/src/map-anthropic-stop-reason.ts).
 
 通过 Chat Completions 兼容接口使用 Gemini 时，签名位于
 `extra_content.google.thought_signature`，按消息或工具调用的原位置保存和回传。

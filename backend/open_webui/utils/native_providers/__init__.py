@@ -7,8 +7,11 @@ import codecs
 import copy
 import hashlib
 import json
+import re
 import time
-from urllib.parse import quote, urlsplit, urlunsplit
+from urllib.parse import quote, unquote_plus, urlencode, urlsplit, urlunsplit
+
+from .streaming import AnthropicStream, GeminiStream
 
 NATIVE_API_TYPES = frozenset({'gemini', 'anthropic'})
 _FORMAT = 'open-webui-native-v1'
@@ -36,6 +39,14 @@ def _kind(api_type):
     return api_type
 
 
+def endpoint_url(base_url: str, path: str, **query) -> str:
+    """Append a provider path before gateway query parameters, replacing protocol-owned keys."""
+    base = urlsplit(base_url)
+    fields = [field for field in base.query.split('&') if field and unquote_plus(field.partition('=')[0]) not in query]
+    fields.extend(urlencode({key: value}) for key, value in query.items() if value is not None)
+    return urlunsplit((base.scheme, base.netloc, base.path.rstrip('/') + '/' + path, '&'.join(fields), ''))
+
+
 def make_binding(api_type: str, base_url: str, model: str) -> dict:
     _kind(api_type)
     parsed = urlsplit(base_url.rstrip('/'))
@@ -55,7 +66,9 @@ def prepare_payload(api_type: str, payload: dict) -> dict:
         result.setdefault('max_tokens', result.pop('max_completion_tokens'))
     if api_type == 'anthropic':
         result.setdefault('max_tokens', 4096)
-    for name in ('generationConfig', 'thinkingConfig', 'thinking', 'output_config', 'toolConfig'):
+    if result.get('response_format') is None:
+        result.pop('response_format', None)
+    for name in ('generationConfig', 'thinkingConfig', 'thinking', 'output_config', 'toolConfig', 'response_format'):
         if name in result and not isinstance(result[name], dict):
             raise ValueError(f'{name} must be an object')
     if api_type == 'gemini' and 'maxOutputTokens' in result.get('generationConfig', {}):
@@ -67,21 +80,35 @@ def prepare_payload(api_type: str, payload: dict) -> dict:
             raise ValueError(f'{name} must be a positive integer')
     thinking = result.get('thinking')
     if thinking is not None:
-        if thinking.get('type') not in ('enabled', 'disabled', 'adaptive'):
+        if thinking.get('type') not in ('enabled', 'disabled', 'adaptive', 'between_tools'):
             raise ValueError('Unsupported native thinking type')
         if thinking['type'] == 'enabled' and (
             type(thinking.get('budget_tokens')) is not int or thinking['budget_tokens'] < 1024
         ):
             raise ValueError('Enabled Anthropic thinking requires budget_tokens >= 1024')
-    for config in (result.get('thinkingConfig'), result.get('generationConfig', {}).get('thinkingConfig')):
-        if config is None:
+        if (
+            api_type == 'anthropic'
+            and thinking['type'] == 'enabled'
+            and thinking['budget_tokens'] >= result['max_tokens']
+        ):
+            raise ValueError('Anthropic thinking budget_tokens must be less than max_tokens')
+    for parent in (result, result.get('generationConfig', {})):
+        if 'thinkingConfig' not in parent:
             continue
+        config = parent['thinkingConfig']
         if not isinstance(config, dict):
             raise ValueError('thinkingConfig must be an object')
         if 'thinkingBudget' in config and (type(config['thinkingBudget']) is not int or config['thinkingBudget'] < -1):
             raise ValueError('thinkingBudget must be an integer >= -1')
         if 'includeThoughts' in config and type(config['includeThoughts']) is not bool:
             raise ValueError('includeThoughts must be a boolean')
+        if 'thinkingLevel' in config and 'thinkingBudget' in config:
+            raise ValueError('Gemini thinkingLevel and thinkingBudget cannot be combined')
+    response_format = result.get('response_format', {})
+    if response_format.get('type') == 'json_schema':
+        schema = response_format.get('json_schema')
+        if not isinstance(schema, dict) or not isinstance(schema.get('schema'), dict):
+            raise ValueError('response_format.json_schema.schema must be an object')
     return result
 
 
@@ -122,9 +149,21 @@ def _arguments(value):
     return parsed
 
 
+def _nonblank(value):
+    return isinstance(value, str) and bool(value.strip())
+
+
+def _validate_thinking(blocks):
+    for block in blocks:
+        if block.get('type') == 'thinking' and not _nonblank(block.get('signature')):
+            raise ValueError('Native thinking block is missing its required signature')
+        if block.get('type') == 'redacted_thinking' and not _nonblank(block.get('data')):
+            raise ValueError('Native redacted thinking block is missing its required data')
+
+
 def _replay(message, binding):
     for detail in message.get('reasoning_details') or []:
-        if detail.get('type') != 'reasoning.native' or detail.get('format') != _FORMAT:
+        if not isinstance(detail, dict) or detail.get('type') != 'reasoning.native' or detail.get('format') != _FORMAT:
             continue
         data = detail.get('data')
         if not isinstance(data, dict):
@@ -132,36 +171,52 @@ def _replay(message, binding):
         if data.get('binding') != binding:
             continue
         blocks = copy.deepcopy(data.get('blocks'))
-        if not isinstance(blocks, list):
+        if not isinstance(blocks, list) or not all(isinstance(b, dict) for b in blocks):
             raise ValueError('Invalid native reasoning blocks')
+        projection = data.get('projection')
+        if not isinstance(projection, dict) or not isinstance(projection.get('tool_calls'), list):
+            raise ValueError('Invalid native reasoning block projection')
         for position in data.get('signed_parts', []):
             if (
                 type(position) is not int
                 or position < 0
                 or position >= len(blocks)
-                or not blocks[position].get('thoughtSignature')
+                or not _nonblank(blocks[position].get('thoughtSignature'))
             ):
                 raise ValueError('Native Gemini replay is missing a required thought signature')
         if data.get('block_integrity') is not None and data['block_integrity'] != _block_integrity(blocks):
             raise ValueError('Native reasoning block integrity mismatch')
         derived = _projection(_message(binding['protocol'], blocks, binding, data.get('source_id')))
-        if 'source_id' not in data:
-            # Old envelopes did not retain responseId; their canonical synthetic IDs
-            # remain the pairing identity, while names and arguments are still checked.
-            for actual, expected in zip(derived['tool_calls'], data.get('projection', {}).get('tool_calls', [])):
-                if str(actual.get('id', '')).startswith('call_gemini_'):
-                    actual['id'] = expected.get('id')
-        if derived != data.get('projection'):
+        if binding['protocol'] == 'gemini' and not data.get('canonical_call_ids'):
+            # Older envelopes hashed JSON in insertion order, which may change in storage.
+            # Only a call with no wire ID can use the saved synthetic pairing identity.
+            functions = [block['functionCall'] for block in blocks if 'functionCall' in block]
+            for fc, actual, expected in zip(functions, derived['tool_calls'], projection['tool_calls']):
+                if (
+                    not fc.get('id')
+                    and isinstance(expected, dict)
+                    and re.fullmatch(r'call_gemini_[0-9a-f]{24}', str(expected.get('id')))
+                ):
+                    actual['id'] = expected['id']
+        if derived != projection:
             raise ValueError('Native reasoning block projection mismatch')
-        if data.get('projection') != _projection(message):
+        if 'execution_call_ids' in data:
+            ids = data['execution_call_ids']
+            if (
+                not isinstance(ids, list)
+                or len(ids) != len(derived['tool_calls'])
+                or not all(_nonblank(i) for i in ids)
+                or len(set(ids)) != len(ids)
+            ):
+                raise ValueError('Invalid native execution call IDs')
+            for call, call_id in zip(derived['tool_calls'], ids):
+                call['id'] = call_id
+        if derived != _projection(message):
             if any(b.get('thoughtSignature') or b.get('type') in ('thinking', 'redacted_thinking') for b in blocks):
                 raise ValueError('Native signed assistant content or tool calls were edited')
             return None
-        for block in blocks:
-            if block.get('type') == 'thinking' and not block.get('signature'):
-                raise ValueError('Native thinking block is missing its required signature')
-            if block.get('type') == 'redacted_thinking' and not block.get('data'):
-                raise ValueError('Native redacted thinking block is missing its required data')
+        if binding['protocol'] == 'anthropic':
+            _validate_thinking(blocks)
         return blocks
     return None
 
@@ -200,13 +255,18 @@ def _content(content, kind):
         raise ValueError('Message content must be text or a list')
     result = []
     for part in content:
+        if not isinstance(part, dict):
+            raise ValueError('Message content parts must be objects')
         if part.get('type') in ('text', 'input_text'):
-            result.extend(_content(part['text'], kind))
+            converted = _content(part['text'], kind)
         elif part.get('type') in ('image_url', 'input_image'):
             image_url = part['image_url']
-            result.append(_image(image_url if isinstance(image_url, str) else image_url['url'], kind))
+            converted = [_image(image_url if isinstance(image_url, str) else image_url['url'], kind)]
         else:
             raise ValueError(f'Unsupported message content type: {part.get("type")}')
+        if kind == 'anthropic' and converted and 'cache_control' in part:
+            converted[-1]['cache_control'] = copy.deepcopy(part['cache_control'])
+        result.extend(converted)
     return result
 
 
@@ -233,32 +293,37 @@ def _messages(kind, messages, binding):
             name, provider_id = calls.pop(call_id)
             content = _content(message.get('content'), kind)
             if kind == 'anthropic':
-                parts = [{'type': 'tool_result', 'tool_use_id': call_id, 'content': content}]
+                parts = [{'type': 'tool_result', 'tool_use_id': provider_id, 'content': content}]
+                if message.get('is_error') is True:
+                    parts[0]['is_error'] = True
             else:
                 text = '\n'.join(p['text'] for p in content if 'text' in p)
                 response = {'name': name, 'response': {'result': text}}
                 if provider_id:
                     response['id'] = provider_id
-                # FunctionResponsePart accepts inlineData only. URI images use the
-                # enclosing user turn's ordinary Part.fileData alongside this result.
-                inline_images = [p for p in content if 'inlineData' in p]
-                if inline_images:
-                    response['parts'] = inline_images
+                images = [p for p in content if 'inlineData' in p or 'fileData' in p]
+                if images:
+                    response['parts'] = images
                 parts = [{'functionResponse': response}]
-                parts.extend(p for p in content if 'fileData' in p)
             role = 'user'
         elif role in ('user', 'assistant'):
             parts = _replay(message, binding) if role == 'assistant' else None
             replayed = parts is not None
             if parts is None:
                 parts = _content(message.get('content'), kind)
+            else:
+                wire_ids = [
+                    part.get('functionCall', part).get('id')
+                    for part in parts
+                    if 'functionCall' in part or part.get('type') == 'tool_use'
+                ]
             for index, call in enumerate(message.get('tool_calls', [])):
                 if call.get('type', 'function') != 'function':
                     raise ValueError('Unsupported tool call type')
                 function = _function(call)
-                provider_id = call.get('id')
-                if kind == 'gemini' and provider_id and provider_id.startswith('call_gemini_'):
-                    provider_id = None
+                provider_id = wire_ids[index] if replayed else call.get('id')
+                if call['id'] in calls:
+                    raise ValueError('Duplicate unresolved native tool call ID')
                 calls[call['id']] = (function['name'], provider_id)
                 if not replayed:
                     if kind == 'gemini':
@@ -287,6 +352,28 @@ def _messages(kind, messages, binding):
     return system, output
 
 
+def _close_anthropic_objects(schema):
+    """Set Claude's required object boundary on a detached schema, never on examples or property names."""
+    if not isinstance(schema, dict):
+        return
+    types = schema.get('type')
+    if types == 'object' or (isinstance(types, list) and 'object' in types) or 'properties' in schema:
+        if schema.setdefault('additionalProperties', False) is not False:
+            raise ValueError('Anthropic strict schemas require additionalProperties: false on objects')
+    for key in ('properties', '$defs', 'definitions'):
+        children = schema.get(key)
+        if isinstance(children, dict):
+            for child in children.values():
+                _close_anthropic_objects(child)
+    for key in ('items', 'anyOf', 'oneOf', 'allOf', 'prefixItems'):
+        children = schema.get(key)
+        if isinstance(children, list):
+            for child in children:
+                _close_anthropic_objects(child)
+        elif isinstance(children, dict):
+            _close_anthropic_objects(children)
+
+
 def _tools(kind, tools, compatibility=None):
     result = []
     for tool in tools:
@@ -304,7 +391,14 @@ def _tools(kind, tools, compatibility=None):
                 if compatibility == 'gemini' and 'parametersJsonSchema' not in function
                 else 'parametersJsonSchema'
             )
+        else:
+            if 'strict' in function:
+                item['strict'] = function['strict']
+            if 'cache_control' in tool or 'cache_control' in function:
+                item['cache_control'] = copy.deepcopy(tool.get('cache_control', function.get('cache_control')))
         item[schema_key] = copy.deepcopy(schema)
+        if item.get('strict') is True:
+            _close_anthropic_objects(item[schema_key])
         result.append(item)
     return [{'functionDeclarations': result}] if kind == 'gemini' else result
 
@@ -318,10 +412,12 @@ def build_request(api_type: str, base_url: str, payload: dict, binding: dict) ->
     if binding.get('model') != (model.removeprefix('models/') if kind == 'gemini' else model):
         raise ValueError('Native binding model does not match request')
     system, messages = _messages(kind, payload.get('messages', []), binding)
+    effort = payload.get('reasoning_effort')
+    response_format = payload.get('response_format', {})
     if kind == 'gemini':
         model_path = quote(model.removeprefix('models/'), safe='/')
-        method = 'streamGenerateContent?alt=sse' if payload.get('stream') else 'generateContent'
-        url = base_url.rstrip('/') + '/models/' + model_path + ':' + method
+        method = 'streamGenerateContent' if payload.get('stream') else 'generateContent'
+        url = endpoint_url(base_url, f'models/{model_path}:{method}', alt='sse' if payload.get('stream') else None)
         body = {'contents': messages}
         if system:
             body['systemInstruction'] = {'parts': system}
@@ -340,7 +436,6 @@ def build_request(api_type: str, base_url: str, payload: dict, binding: dict) ->
                 generation[target] = copy.deepcopy(payload[source])
         if isinstance(generation.get('stopSequences'), str):
             generation['stopSequences'] = [generation['stopSequences']]
-        response_format = payload.get('response_format')
         if response_format:
             if response_format.get('type') == 'json_object':
                 generation['responseMimeType'] = 'application/json'
@@ -353,20 +448,43 @@ def build_request(api_type: str, base_url: str, payload: dict, binding: dict) ->
         generation.update(copy.deepcopy(payload.get('generationConfig', {})))
         if 'thinkingConfig' in payload:
             generation['thinkingConfig'] = copy.deepcopy(payload['thinkingConfig'])
+        if effort in ('minimal', 'low', 'medium', 'high', 'xhigh'):
+            config = generation.setdefault('thinkingConfig', {})
+            if 'thinkingBudget' not in config:
+                config.setdefault('thinkingLevel', effort.upper())
         if generation:
             body['generationConfig'] = generation
         for key in ('safetySettings', 'cachedContent', 'toolConfig'):
             if key in payload:
                 body[key] = copy.deepcopy(payload[key])
     else:
-        url = base_url.rstrip('/') + '/messages'
+        url = endpoint_url(base_url, 'messages')
         body = {'model': model, 'messages': messages, 'max_tokens': payload['max_tokens']}
         if system:
             body['system'] = system
-        for key in ('stream', 'temperature', 'top_p', 'top_k', 'thinking', 'output_config', 'service_tier'):
+        for key in (
+            'stream',
+            'temperature',
+            'top_p',
+            'top_k',
+            'thinking',
+            'output_config',
+            'service_tier',
+            'cache_control',
+            'stop_sequences',
+        ):
             if key in payload:
                 body[key] = copy.deepcopy(payload[key])
-        if 'stop' in payload:
+        if effort in ('low', 'medium', 'high', 'xhigh', 'max'):
+            body.setdefault('output_config', {}).setdefault('effort', effort)
+        if response_format and 'format' not in body.get('output_config', {}):
+            if response_format.get('type') == 'json_schema':
+                schema = copy.deepcopy(response_format['json_schema']['schema'])
+                _close_anthropic_objects(schema)
+                body.setdefault('output_config', {})['format'] = {'type': 'json_schema', 'schema': schema}
+            elif response_format.get('type') != 'text':
+                raise ValueError('Unsupported Anthropic response format. Use json_schema with explicit properties.')
+        if 'stop' in payload and 'stop_sequences' not in body:
             body['stop_sequences'] = [payload['stop']] if isinstance(payload['stop'], str) else payload['stop']
     if payload.get('tools'):
         body['tools'] = _tools(kind, payload['tools'], payload.get('_native_tool_schema_compatibility'))
@@ -390,7 +508,7 @@ def build_request(api_type: str, base_url: str, payload: dict, binding: dict) ->
         if kind == 'gemini':
             body.setdefault('toolConfig', {})['functionCallingConfig'] = converted
         else:
-            if payload.get('parallel_tool_calls') is False:
+            if converted['type'] != 'none' and payload.get('parallel_tool_calls') is False:
                 converted['disable_parallel_tool_use'] = True
             body['tool_choice'] = converted
     elif kind == 'anthropic' and payload.get('parallel_tool_calls') is False and payload.get('tools'):
@@ -399,53 +517,97 @@ def build_request(api_type: str, base_url: str, payload: dict, binding: dict) ->
 
 
 def _usage(kind, data):
+    result = {}
+    usage = data.get('usageMetadata' if kind == 'gemini' else 'usage') or {}
+    if not isinstance(usage, dict):
+        raise ValueError('Invalid native usage data')
     if kind == 'gemini':
-        usage = data.get('usageMetadata', {})
-        prompt = usage.get('promptTokenCount', 0)
-        thought = usage.get('thoughtsTokenCount', 0)
-        output = usage.get('candidatesTokenCount', 0) + thought
-        result = {
-            'prompt_tokens': prompt,
-            'completion_tokens': output,
-            'total_tokens': usage.get('totalTokenCount', prompt + output),
-        }
-        if thought:
-            result['completion_tokens_details'] = {'reasoning_tokens': thought}
-        if usage.get('cachedContentTokenCount'):
-            result['prompt_tokens_details'] = {'cached_tokens': usage['cachedContentTokenCount']}
+        prompt = usage.get('promptTokenCount')
+        if prompt is not None:
+            prompt += usage.get('toolUsePromptTokenCount') or 0
+        thought = usage.get('thoughtsTokenCount')
+        output = usage.get('candidatesTokenCount')
+        if thought is not None:
+            output = (output or 0) + thought
+        cached = usage.get('cachedContentTokenCount')
+        if usage.get('totalTokenCount') is not None:
+            result['total_tokens'] = usage['totalTokenCount']
     else:
-        usage = data.get('usage', {})
-        cached = usage.get('cache_read_input_tokens', 0)
-        prompt = usage.get('input_tokens', 0) + cached + usage.get('cache_creation_input_tokens', 0)
-        output = usage.get('output_tokens', 0)
-        result = {'prompt_tokens': prompt, 'completion_tokens': output, 'total_tokens': prompt + output}
-        if cached:
-            result['prompt_tokens_details'] = {'cached_tokens': cached}
+        cached = usage.get('cache_read_input_tokens')
+        written = usage.get('cache_creation_input_tokens')
+        if written is not None:
+            result['cache_creation_input_tokens'] = written
+        prompt = usage.get('input_tokens')
+        if prompt is not None:
+            prompt += (cached or 0) + (written or 0)
+        output = usage.get('output_tokens')
+        details = usage.get('output_tokens_details') or {}
+        if not isinstance(details, dict):
+            raise ValueError('Invalid Anthropic output token details')
+        thought = details.get('thinking_tokens')
+    if prompt is not None:
+        result['prompt_tokens'] = prompt
+    if output is not None:
+        result['completion_tokens'] = output
+    if prompt is not None and output is not None:
+        result.setdefault('total_tokens', prompt + output)
+    if cached is not None:
+        result['prompt_tokens_details'] = {'cached_tokens': cached}
+    if thought is not None:
+        result['completion_tokens_details'] = {'reasoning_tokens': thought}
     return result
 
 
 def _finish(kind, reason, has_calls=False):
+    if has_calls:
+        required = 'STOP' if kind == 'gemini' else 'tool_use'
+        if reason != required:
+            raise ValueError(f'Incomplete {kind} tool response: expected {required}, got {reason}')
+        return 'tool_calls'
     if kind == 'gemini':
-        if reason == 'MAX_TOKENS':
+        if reason in ('MAX_TOKENS', 'CONTINUATION'):
             return 'length'
-        if reason in ('SAFETY', 'RECITATION', 'BLOCKLIST', 'PROHIBITED_CONTENT', 'SPII', 'IMAGE_SAFETY'):
+        if reason in (
+            'SAFETY',
+            'RECITATION',
+            'LANGUAGE',
+            'BLOCKLIST',
+            'PROHIBITED_CONTENT',
+            'SPII',
+            'IMAGE_SAFETY',
+            'IMAGE_PROHIBITED_CONTENT',
+            'IMAGE_RECITATION',
+            'ESCALATION',
+        ):
             return 'content_filter'
-        if reason in ('MALFORMED_FUNCTION_CALL', 'UNEXPECTED_TOOL_CALL'):
+        if reason not in ('STOP', None):
             raise ValueError(f'Gemini completion failed: {reason}')
-        return 'tool_calls' if has_calls else 'stop'
-    return {'max_tokens': 'length', 'tool_use': 'tool_calls', 'refusal': 'content_filter'}.get(reason, 'stop')
+    else:
+        if reason in ('max_tokens', 'model_context_window_exceeded'):
+            return 'length'
+        if reason == 'refusal':
+            return 'content_filter'
+        if reason not in ('end_turn', 'stop_sequence', None):
+            raise ValueError(f'Anthropic completion failed: {reason}')
+    return 'stop'
 
 
 def _call_id(binding, ordinal, call, source_id=None):
-    return 'call_gemini_' + hashlib.sha256(_json([binding, source_id, ordinal, call]).encode()).hexdigest()[:24]
+    return 'call_gemini_' + _block_integrity([binding, source_id, ordinal, call])[:24]
 
 
 def _message(kind, blocks, binding, source_id=None):
     message = {'role': 'assistant', 'content': ''}
     thoughts, calls = [], []
-    for index, block in enumerate(blocks):
+    if not isinstance(blocks, list) or not all(isinstance(b, dict) for b in blocks):
+        raise ValueError('Invalid native content blocks')
+    for block in blocks:
         if kind == 'gemini':
-            if set(block) - {'text', 'thought', 'thoughtSignature', 'functionCall'}:
+            if 'thoughtSignature' in block and not _nonblank(block['thoughtSignature']):
+                raise ValueError('Invalid Gemini thought signature')
+            if set(block) - {'text', 'thought', 'thoughtSignature', 'functionCall', 'partMetadata'} or (
+                'text' in block and 'functionCall' in block
+            ):
                 raise ValueError('Unsupported Gemini output part')
             if 'text' in block:
                 if block.get('thought'):
@@ -458,10 +620,12 @@ def _message(kind, blocks, binding, source_id=None):
                     raise ValueError('Gemini function call arguments and name require an object')
                 if 'partialArgs' in fc or 'willContinue' in fc:
                     raise ValueError('Unsupported Gemini function call fragment fields')
-                if not isinstance(fc.get('name'), str) or not fc['name'].strip():
+                if not _nonblank(fc.get('name')):
                     raise ValueError('Gemini function call requires a nonempty name')
                 if 'args' in fc and not isinstance(fc['args'], dict):
                     raise ValueError('Gemini function call arguments must be an object')
+                if 'id' in fc and not _nonblank(fc['id']):
+                    raise ValueError('Invalid Gemini function call ID')
                 call_id = fc.get('id') or _call_id(binding, len(calls), fc, source_id)
                 calls.append(
                     {
@@ -470,7 +634,7 @@ def _message(kind, blocks, binding, source_id=None):
                         'function': {'name': fc['name'], 'arguments': _json(fc.get('args', {}))},
                     }
                 )
-            elif set(block) - {'thoughtSignature', 'thought'}:
+            elif set(block) - {'thoughtSignature', 'thought', 'partMetadata'}:
                 raise ValueError('Unsupported Gemini output part')
         else:
             typ = block.get('type')
@@ -479,11 +643,15 @@ def _message(kind, blocks, binding, source_id=None):
             elif typ == 'thinking':
                 thoughts.append(block.get('thinking', ''))
             elif typ == 'tool_use':
+                if not all(_nonblank(block.get(key)) for key in ('id', 'name')):
+                    raise ValueError('Anthropic tool use requires a nonempty ID and name')
+                if not isinstance(block.get('input'), dict):
+                    raise ValueError('Anthropic tool use input must be an object')
                 calls.append(
                     {
                         'id': block['id'],
                         'type': 'function',
-                        'function': {'name': block['name'], 'arguments': _json(block.get('input', {}))},
+                        'function': {'name': block['name'], 'arguments': _json(block['input'])},
                     }
                 )
             elif typ == 'redacted_thinking':
@@ -495,6 +663,10 @@ def _message(kind, blocks, binding, source_id=None):
     if thoughts:
         message['reasoning_content'] = ''.join(thoughts)
     if calls:
+        if len({call['id'] for call in calls}) != len(calls):
+            raise ValueError('Duplicate native tool call ID in one response')
+        if kind == 'anthropic':
+            _validate_thinking(blocks)
         message['tool_calls'] = calls
     if blocks:
         message['reasoning_details'] = [
@@ -507,6 +679,7 @@ def _message(kind, blocks, binding, source_id=None):
                     'blocks': copy.deepcopy(blocks),
                     'projection': _projection(message),
                     'source_id': source_id,
+                    **({'canonical_call_ids': True} if kind == 'gemini' and calls else {}),
                     'block_integrity': _block_integrity(blocks),
                     'signed_parts': [i for i, block in enumerate(blocks) if block.get('thoughtSignature')],
                 },
@@ -517,18 +690,24 @@ def _message(kind, blocks, binding, source_id=None):
 
 def normalize_response(api_type: str, data: dict, model: str, binding: dict) -> dict:
     kind = _kind(api_type)
+    if not isinstance(data, dict):
+        raise ValueError('Invalid native provider response')
     if 'error' in data:
         raise ValueError(f'Native provider error: {_json(data["error"])}')
     if kind == 'gemini':
         candidates = data.get('candidates', [])
-        if not candidates:
-            feedback = data.get('promptFeedback', {})
-            if feedback.get('blockReason'):
-                candidates = [{'content': {'parts': []}, 'finishReason': 'SAFETY'}]
-            else:
-                raise ValueError('Gemini response has no candidates')
+        if not isinstance(data.get('promptFeedback', {}), dict):
+            raise ValueError('Invalid Gemini prompt feedback')
+        if data.get('promptFeedback', {}).get('blockReason'):
+            candidates = [{'finishReason': 'SAFETY'}]
+        if not isinstance(candidates, list) or not candidates:
+            raise ValueError('Gemini response has no candidates')
         choices = []
         for index, candidate in enumerate(candidates):
+            if not isinstance(candidate, dict) or not isinstance(candidate.get('content', {}), dict):
+                raise ValueError('Invalid Gemini candidate')
+            if 'content' not in candidate and not candidate.get('finishReason'):
+                raise ValueError('Empty Gemini candidate')
             message = _message(kind, candidate.get('content', {}).get('parts', []), binding, data.get('responseId'))
             choices.append(
                 {
@@ -538,8 +717,14 @@ def normalize_response(api_type: str, data: dict, model: str, binding: dict) -> 
                 }
             )
     else:
-        message = _message(kind, data.get('content', []), binding)
-        choices = [{'index': 0, 'message': message, 'finish_reason': _finish(kind, data.get('stop_reason'))}]
+        message = _message(kind, data.get('content'), binding)
+        choices = [
+            {
+                'index': 0,
+                'message': message,
+                'finish_reason': _finish(kind, data.get('stop_reason'), bool(message.get('tool_calls'))),
+            }
+        ]
     return {
         'id': data.get('id') or data.get('responseId') or 'chatcmpl-native',
         'object': 'chat.completion',
@@ -554,17 +739,25 @@ def normalize_models(api_type: str, data: dict) -> dict:
     kind = _kind(api_type)
     result = []
     for item in data.get('models' if kind == 'gemini' else 'data', []):
+        if not isinstance(item, dict):
+            raise ValueError('Invalid native model entry')
+        model_id = item.get('name' if kind == 'gemini' else 'id')
+        if not isinstance(model_id, str) or not model_id.removeprefix('models/').strip():
+            raise ValueError('Invalid native model ID')
         if kind == 'gemini':
             methods = item.get('supportedGenerationMethods')
+            if methods is not None and (not isinstance(methods, list) or not all(isinstance(m, str) for m in methods)):
+                raise ValueError('Invalid Gemini generation methods')
             if methods is not None and 'generateContent' not in methods:
                 continue
-            model_id = item['name'].removeprefix('models/')
-        else:
-            model_id = item['id']
+            model_id = model_id.removeprefix('models/')
+        name = item.get('display_name', item.get('displayName'))
+        if name is not None and not isinstance(name, str):
+            raise ValueError('Invalid native model name')
         result.append(
             {
                 'id': model_id,
-                'name': item.get('display_name') or item.get('displayName') or model_id,
+                'name': name or model_id,
                 'object': 'model',
                 'created': 0,
                 'owned_by': kind,
@@ -612,157 +805,35 @@ def _sse(model, delta, finish=None, usage=None, response_id='chatcmpl-native'):
 
 async def stream_response(api_type: str, chunks, model: str, binding: dict):
     kind = _kind(api_type)
-    blocks, partial_json, usage_data = [], {}, {}
-    completed, reason, response_id = False, None, 'chatcmpl-native'
-    tool_index = {}
-    call_source_id = None
+    stream = GeminiStream() if kind == 'gemini' else AnthropicStream()
     async for frame in _events(chunks):
         if frame == '[DONE]':
             break
         data = json.loads(frame)
+        if not isinstance(data, dict):
+            raise ValueError('Invalid native provider stream event')
         if 'error' in data or data.get('type') == 'error':
             raise ValueError(f'Native provider stream error: {_json(data)}')
-        if kind == 'gemini':
-            if 'usageMetadata' in data:
-                usage_data['usageMetadata'] = data['usageMetadata']
-            response_id = data.get('responseId', response_id)
-            if data.get('promptFeedback', {}).get('blockReason'):
-                completed, reason = True, 'SAFETY'
-            candidates = data.get('candidates', [])
-            if len(candidates) > 1:
-                raise ValueError('Streaming multiple Gemini candidates is unsupported')
-            for candidate in candidates:
-                for block in candidate.get('content', {}).get('parts', []):
-                    # Text fragments remain separate parts, preserving signatures on their originating part.
-                    if 'functionCall' in block:
-                        if not tool_index:
-                            # A provider may report responseId only after calls have
-                            # already streamed. Their emitted IDs must remain frozen.
-                            call_source_id = response_id if response_id != 'chatcmpl-native' else None
-                        index = len(blocks)
-                        msg = _message(kind, [block], binding)
-                        call = msg['tool_calls'][0]
-                        # Call ordinal is stable even when streaming fragments text parts.
-                        if not block['functionCall'].get('id'):
-                            call['id'] = _call_id(
-                                binding,
-                                len(tool_index),
-                                block['functionCall'],
-                                call_source_id,
-                            )
-                        tool_index[index] = len(tool_index)
-                        yield _sse(
-                            model, {'tool_calls': [{'index': tool_index[index], **call}]}, response_id=response_id
-                        )
-                    elif 'text' in block:
-                        yield _sse(
-                            model,
-                            {'reasoning_content' if block.get('thought') else 'content': block['text']},
-                            response_id=response_id,
-                        )
-                    elif set(block) - {'thoughtSignature', 'thought'}:
-                        raise ValueError('Unsupported Gemini stream output part')
-                    blocks.append(copy.deepcopy(block))
-                if candidate.get('finishReason'):
-                    completed, reason = True, candidate['finishReason']
-        else:
-            typ = data.get('type')
-            if typ == 'message_start':
-                message = data['message']
-                response_id = message.get('id', response_id)
-                usage_data['usage'] = copy.deepcopy(message.get('usage', {}))
-            elif typ == 'content_block_start':
-                index = data['index']
-                if index != len(blocks):
-                    raise ValueError('Invalid Anthropic block sequence')
-                block = copy.deepcopy(data['content_block'])
-                blocks.append(block)
-                block_type = block.get('type')
-                if block_type == 'text':
-                    if block.get('text'):
-                        yield _sse(model, {'content': block['text']}, response_id=response_id)
-                elif block_type == 'thinking':
-                    if block.get('thinking'):
-                        yield _sse(model, {'reasoning_content': block['thinking']}, response_id=response_id)
-                elif block_type == 'tool_use':
-                    tool_index[index] = len(tool_index)
-                    partial_json[index] = ''
-                    yield _sse(
-                        model,
-                        {
-                            'tool_calls': [
-                                {
-                                    'index': tool_index[index],
-                                    'id': block['id'],
-                                    'type': 'function',
-                                    'function': {'name': block['name'], 'arguments': ''},
-                                }
-                            ]
-                        },
-                        response_id=response_id,
-                    )
-                elif block_type != 'redacted_thinking':
-                    raise ValueError(f'Unsupported Anthropic stream block: {block_type}')
-            elif typ == 'content_block_delta':
-                index, delta = data['index'], data['delta']
-                if index >= len(blocks):
-                    raise ValueError('Native delta without content block')
-                block = blocks[index]
-                delta_type = delta.get('type')
-                if delta_type == 'text_delta':
-                    block['text'] = block.get('text', '') + delta['text']
-                    yield _sse(model, {'content': delta['text']}, response_id=response_id)
-                elif delta_type == 'thinking_delta':
-                    block['thinking'] = block.get('thinking', '') + delta['thinking']
-                    yield _sse(model, {'reasoning_content': delta['thinking']}, response_id=response_id)
-                elif delta_type == 'signature_delta':
-                    block['signature'] = block.get('signature', '') + delta['signature']
-                elif delta_type == 'input_json_delta':
-                    partial_json[index] += delta['partial_json']
-                    yield _sse(
-                        model,
-                        {
-                            'tool_calls': [
-                                {'index': tool_index[index], 'function': {'arguments': delta['partial_json']}}
-                            ]
-                        },
-                        response_id=response_id,
-                    )
-                else:
-                    raise ValueError(f'Unsupported Anthropic stream delta: {delta_type}')
-            elif typ == 'content_block_stop':
-                index = data['index']
-                if index in partial_json and partial_json[index]:
-                    blocks[index]['input'] = _arguments(partial_json[index])
-                elif index in partial_json:
-                    yield _sse(
-                        model,
-                        {
-                            'tool_calls': [
-                                {
-                                    'index': tool_index[index],
-                                    'function': {'arguments': _json(blocks[index].get('input', {}))},
-                                }
-                            ]
-                        },
-                        response_id=response_id,
-                    )
-            elif typ == 'message_delta':
-                reason = data.get('delta', {}).get('stop_reason', reason)
-                usage_data.setdefault('usage', {}).update(data.get('usage', {}))
-            elif typ == 'message_stop':
-                completed = True
-            elif typ != 'ping':
-                raise ValueError(f'Unsupported Anthropic stream event: {typ}')
-    if not completed:
+        for delta in stream.feed(data):
+            response_id = stream.response.get('id') or stream.response.get('responseId') or 'chatcmpl-native'
+            yield _sse(model, delta, response_id=response_id)
+        if kind == 'anthropic' and stream.stopped:
+            break
+
+    if kind == 'anthropic' and not stream.stopped:
         raise ValueError('Native provider stream truncated before completion')
-    source_id = (
-        call_source_id
-        if kind == 'gemini' and tool_index
-        else (response_id if response_id != 'chatcmpl-native' else None)
-    )
-    message = _message(kind, blocks, binding, source_id)
+
+    # Do not release even a syntactically valid call until the entire batch is safe.
+    response = normalize_response(kind, stream.response, model, binding)
+    if kind == 'gemini' and not stream.candidate.get('finishReason'):
+        raise ValueError('Native provider stream truncated before completion')
+    choice = response['choices'][0]
+    message, response_id = choice['message'], response['id']
+    if calls := message.get('tool_calls'):
+        yield _sse(
+            model, {'tool_calls': [{'index': i, **call} for i, call in enumerate(calls)]}, response_id=response_id
+        )
     if message.get('reasoning_details'):
         yield _sse(model, {'reasoning_details': message['reasoning_details']}, response_id=response_id)
-    yield _sse(model, {}, _finish(kind, reason, bool(message.get('tool_calls'))), _usage(kind, usage_data), response_id)
+    yield _sse(model, {}, choice['finish_reason'], response['usage'], response_id)
     yield b'data: [DONE]\n\n'

@@ -104,7 +104,11 @@ from open_webui.utils.files import (
     get_image_base64_from_url,
     get_image_url_from_base64,
 )
-from open_webui.utils.images.context import build_tool_result_parts, get_image_tool_result_files
+from open_webui.utils.images.context import (
+    build_tool_result_parts,
+    get_image_tool_result_files,
+    should_flatten_tool_images,
+)
 from open_webui.utils.filter import (
     FilterContext,
     get_filter_context,
@@ -448,7 +452,7 @@ def append_to_text_field(item: dict, key: str, value: str) -> None:
     item[key] = text
 
 
-def append_native_streamed_reasoning(output: list, details):
+def append_native_streamed_reasoning(output: list, details, round_ids: dict[str, str] | None = None):
     """A completed native envelope belongs to this round's current output position."""
     native = [
         copy.deepcopy(item)
@@ -457,6 +461,25 @@ def append_native_streamed_reasoning(output: list, details):
     ]
     if not native:
         return None
+    for detail in native:
+        data = detail.get('data')
+        if not isinstance(data, dict):
+            continue
+        # Only the current stream knows which reused provider IDs were remapped.
+        # Keep both the signed blocks and their original projection unchanged.
+        data.pop('execution_call_ids', None)
+        projection = data.get('projection')
+        if not round_ids or not isinstance(projection, dict):
+            continue
+        calls = projection.get('tool_calls')
+        if not isinstance(calls, list) or len(calls) != len(round_ids):
+            continue
+        provider_ids = [call.get('id') for call in calls if isinstance(call, dict)]
+        if not all(isinstance(key, str) for key in provider_ids) or set(provider_ids) != round_ids.keys():
+            continue
+        execution_ids = [round_ids[call_id] for call_id in provider_ids]
+        if execution_ids != provider_ids:
+            data['execution_call_ids'] = execution_ids
     item = {
         'type': 'reasoning',
         'id': output_id('r'),
@@ -2836,6 +2859,7 @@ def process_messages_with_output(
     preserve_compaction_ids: bool = False,
     current_response_id: str | None = None,
     include_file_context: bool = False,
+    flatten_tool_images: bool = True,
 ) -> list[dict]:
     """
     Process messages with OR-aligned output items for LLM consumption.
@@ -2890,7 +2914,7 @@ def process_messages_with_output(
                 message['output'],
                 raw=True,
                 reasoning_format=reasoning_format,
-                flatten_tool_images=True,
+                flatten_tool_images=flatten_tool_images,
                 include_tool_images=include_tool_images,
                 include_tool_result_refs=preserve_compaction_ids,
             )
@@ -3214,6 +3238,7 @@ async def process_chat_payload(request, form_data, user, metadata, model):
     form_data['messages'] = process_messages_with_output(
         form_data.get('messages', []),
         reasoning_format=get_reasoning_format(model),
+        flatten_tool_images=should_flatten_tool_images(model),
         include_tool_images=(model.get('info', {}).get('meta', {}).get('capabilities') or {}).get('vision', True),
         preserve_compaction_ids=getattr(getattr(request, 'state', None), 'context_compaction', {}).get('mode') == 'v2',
         current_response_id=metadata.get('assistant_message_id'),
@@ -4221,6 +4246,7 @@ async def process_chat_payload(request, form_data, user, metadata, model):
             process_messages_with_output(
                 [assistant_message],
                 reasoning_format=get_reasoning_format(model),
+                flatten_tool_images=should_flatten_tool_images(model),
                 include_tool_images=(model.get('info', {}).get('meta', {}).get('capabilities') or {}).get(
                     'vision', True
                 ),
@@ -4275,6 +4301,7 @@ async def process_chat_payload(request, form_data, user, metadata, model):
                         process_messages_with_output(
                             compacted,
                             reasoning_format=get_reasoning_format(model),
+                            flatten_tool_images=should_flatten_tool_images(model),
                             include_file_context=metadata['include_file_context'],
                         )
                     )
@@ -4790,6 +4817,7 @@ async def resume_tool_calls(request, form_data, user, model, metadata, message) 
                 *process_messages_with_output(
                     [assistant_message],
                     reasoning_format=get_reasoning_format(model),
+                    flatten_tool_images=should_flatten_tool_images(model),
                     include_tool_images=(model.get('info', {}).get('meta', {}).get('capabilities') or {}).get(
                         'vision', True
                     ),
@@ -7134,7 +7162,9 @@ async def streaming_chat_response_handler(response, ctx):
                                         else []
                                     )
                                     native_reasoning_item = (
-                                        append_native_streamed_reasoning(output, reasoning_detail_items)
+                                        append_native_streamed_reasoning(
+                                            output, reasoning_detail_items, round_tool_call_ids
+                                        )
                                         if any(
                                             item.get('type') == 'reasoning.native'
                                             and item.get('format') == 'open-webui-native-v1'
@@ -8270,7 +8300,7 @@ async def streaming_chat_response_handler(response, ctx):
                                 output,
                                 raw=True,
                                 reasoning_format=get_reasoning_format(replay_model),
-                                flatten_tool_images=True,
+                                flatten_tool_images=should_flatten_tool_images(replay_model),
                                 include_tool_images=(
                                     model.get('info', {}).get('meta', {}).get('capabilities') or {}
                                 ).get('vision', True),
@@ -8279,19 +8309,6 @@ async def streaming_chat_response_handler(response, ctx):
                                 ).get('mode')
                                 == 'v2',
                             )
-
-                            # Chat Completions providers don't support multimodal
-                            # tool messages.  Extract images into a user message.
-                            image_urls = []
-                            for message in tool_messages:
-                                if message.get('role') == 'tool' and isinstance(message.get('content'), list):
-                                    text_parts = []
-                                    for part in message['content']:
-                                        if part.get('type') == 'input_text':
-                                            text_parts.append(part.get('text', ''))
-                                        elif part.get('type') == 'input_image':
-                                            image_urls.append(part.get('image_url', ''))
-                                    message['content'] = ''.join(text_parts)
 
                             if (
                                 current_usage
@@ -8311,20 +8328,6 @@ async def streaming_chat_response_handler(response, ctx):
                                     for ref in message.get('_tool_result_refs', []):
                                         ref['message_id'] = metadata['message_id']
                             messages = [*messages, *tool_messages]
-
-                            if image_urls:
-                                messages.append(
-                                    {
-                                        'role': 'user',
-                                        'content': [
-                                            {
-                                                'type': 'text',
-                                                'text': 'Here are the images from the tool results above. Please analyze them.',
-                                            },
-                                            *[{'type': 'image_url', 'image_url': {'url': url}} for url in image_urls],
-                                        ],
-                                    }
-                                )
 
                             if (
                                 getattr(getattr(request, 'state', None), 'context_compaction', {}).get('mode')
@@ -8772,7 +8775,7 @@ async def streaming_chat_response_handler(response, ctx):
                                         ],
                                         raw=True,
                                         reasoning_format=get_reasoning_format(replay_model),
-                                        flatten_tool_images=True,
+                                        flatten_tool_images=should_flatten_tool_images(replay_model),
                                         include_tool_images=(
                                             model.get('info', {}).get('meta', {}).get('capabilities') or {}
                                         ).get('vision', True),

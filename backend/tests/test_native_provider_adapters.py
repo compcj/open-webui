@@ -242,6 +242,7 @@ def test_native_azure_auth_conflicts(config):
         ('anthropic', {'max_tokens': 0}),
         ('anthropic', {'thinking': {'type': 'enabled'}}),
         ('gemini', {'thinkingConfig': []}),
+        ('gemini', {'generationConfig': {'thinkingConfig': None}, 'reasoning_effort': 'high'}),
         ('gemini', {'generationConfig': {'thinkingConfig': {'thinkingBudget': 'many'}}}),
     ],
 )
@@ -430,7 +431,7 @@ async def test_empty_tool_arguments_and_multiline_sse_cr_lines():
 def test_gemini_response_identity_prevents_cross_reply_tool_id_collision():
     data = {
         'responseId': 'first',
-        'candidates': [{'content': {'parts': [{'functionCall': {'name': 'f', 'args': {}}}]}}],
+        'candidates': [{'content': {'parts': [{'functionCall': {'name': 'f', 'args': {}}}]}, 'finishReason': 'STOP'}],
     }
     first = native.normalize_response('gemini', data, 'models/example', binding())['choices'][0]['message']
     data['responseId'] = 'second'
@@ -457,14 +458,14 @@ def test_native_replay_detects_tampered_blocks(kind, edit):
             {'text': 'visible'},
             {'functionCall': {'name': 'fetch', 'args': {}}, 'thoughtSignature': 't'},
         ]
-        data = {'responseId': 'r', 'candidates': [{'content': {'parts': blocks}}]}
+        data = {'responseId': 'r', 'candidates': [{'content': {'parts': blocks}, 'finishReason': 'STOP'}]}
     else:
         blocks = [
             {'type': 'thinking', 'thinking': 'secret', 'signature': 's'},
             {'type': 'text', 'text': 'visible'},
             {'type': 'tool_use', 'id': 'c', 'name': 'fetch', 'input': {}},
         ]
-        data = {'content': blocks}
+        data = {'content': blocks, 'stop_reason': 'tool_use'}
     message = native.normalize_response(kind, data, 'models/example', binding(kind))['choices'][0]['message']
     stored = message['reasoning_details'][0]['data']['blocks']
     if edit == 'signature':
@@ -514,7 +515,7 @@ def test_replay_compares_native_call_projection_even_with_recomputed_digest():
     import hashlib
 
     b = binding('anthropic')
-    data = {'content': [{'type': 'tool_use', 'id': 'c', 'name': 'fetch', 'input': {'x': 1}}]}
+    data = {'content': [{'type': 'tool_use', 'id': 'c', 'name': 'fetch', 'input': {'x': 1}}], 'stop_reason': 'tool_use'}
     message = native.normalize_response('anthropic', data, 'models/example', b)['choices'][0]['message']
     envelope = message['reasoning_details'][0]['data']
     envelope['blocks'][0]['input']['x'] = 2
@@ -605,8 +606,8 @@ def test_real_tool_output_conversion_preserves_native_images(kind, url):
         if url.startswith('data:'):
             assert result['parts'] == [{'inlineData': {'mimeType': 'image/png', 'data': 'YQ=='}}]
         else:
-            assert 'parts' not in result
-            assert parts[1] == {'fileData': {'fileUri': url}}
+            assert len(parts) == 1
+            assert result['parts'] == [{'fileData': {'fileUri': url}}]
 
 
 @pytest.mark.asyncio
@@ -681,3 +682,133 @@ async def test_gemini_fragment_stream_never_emits_a_complete_tool_call():
         ):
             emitted.append(part)
     assert emitted == []
+
+
+@pytest.mark.parametrize('kind', ['gemini', 'anthropic'])
+@pytest.mark.parametrize('stream', [False, True])
+def test_gateway_query_after_generation_endpoint(kind, stream):
+    base = 'https://gateway.example.test/lab/?tenant=a%2Fb&alt=json&tenant=lab#ignored'
+    request = {'model': 'example', 'stream': stream}
+    url, _ = native.build_request(kind, base, request, native.make_binding(kind, base, 'example'))
+    if kind == 'anthropic':
+        assert url == 'https://gateway.example.test/lab/messages?tenant=a%2Fb&alt=json&tenant=lab'
+    else:
+        method = 'streamGenerateContent' if stream else 'generateContent'
+        assert url == f'https://gateway.example.test/lab/models/example:{method}?tenant=a%2Fb&tenant=lab' + (
+            '&alt=sse' if stream else ''
+        )
+
+
+@pytest.mark.parametrize('kind', ['gemini', 'anthropic'])
+def test_native_reasoning_effort_and_json_schema_respect_explicit_config(kind):
+    schema = {'type': 'object', 'properties': {'city': {'type': 'string'}}, 'additionalProperties': False}
+    payload = {
+        'model': 'models/example',
+        'reasoning_effort': 'medium',
+        'response_format': {'type': 'json_schema', 'json_schema': {'name': 'city', 'schema': schema}},
+    }
+    original = copy.deepcopy(payload)
+    _, body = native.build_request(kind, 'https://p', payload, binding(kind))
+    assert payload == original
+    assert 'reasoning_effort' not in body
+    if kind == 'anthropic':
+        assert body['output_config'] == {'effort': 'medium', 'format': {'type': 'json_schema', 'schema': schema}}
+        payload['output_config'] = {'effort': 'high', 'format': {'type': 'json_schema', 'schema': {'type': 'string'}}}
+        _, body = native.build_request(kind, 'https://p', payload, binding(kind))
+        assert body['output_config'] == payload['output_config']
+    else:
+        assert body['generationConfig']['thinkingConfig'] == {'thinkingLevel': 'MEDIUM'}
+        assert body['generationConfig']['responseJsonSchema'] == schema
+        for config in ({'thinkingBudget': 0}, {'thinkingLevel': 'HIGH', 'includeThoughts': True}):
+            payload['generationConfig'] = {'thinkingConfig': config}
+            _, body = native.build_request(kind, 'https://p', payload, binding(kind))
+            assert body['generationConfig']['thinkingConfig'] == config
+
+
+def test_anthropic_preserves_explicit_cache_boundaries_and_strict_tool_choice():
+    cache = {'type': 'ephemeral'}
+    payload = {
+        'model': 'models/example',
+        'messages': [
+            {
+                'role': 'system',
+                'content': [{'type': 'text', 'text': 'a', 'cache_control': cache}, {'type': 'text', 'text': 'b'}],
+            },
+            {'role': 'user', 'content': 'question'},
+        ],
+        'cache_control': cache,
+        'tools': [{'type': 'function', 'function': {'name': 'fetch', 'strict': True}, 'cache_control': cache}],
+        'tool_choice': 'none',
+        'parallel_tool_calls': False,
+        'stop_sequences': ['done'],
+    }
+    _, wire = native.build_request('anthropic', 'https://p', payload, binding('anthropic'))
+    assert wire['system'] == payload['messages'][0]['content']
+    assert wire['cache_control'] == wire['tools'][0]['cache_control'] == cache
+    assert wire['tools'][0]['strict'] is True
+    assert wire['tools'][0]['input_schema']['additionalProperties'] is False
+    assert wire['tool_choice'] == {'type': 'none'}
+    assert wire['stop_sequences'] == ['done']
+
+
+def test_claude_closes_only_schema_objects_on_strict_copies():
+    schema = {
+        'type': 'object',
+        'properties': {'items': {'type': 'array', 'items': {'anyOf': [{'type': 'object'}, {'type': 'null'}]}}},
+        '$defs': {'example': {'type': ['object', 'null']}},
+        'examples': [{'type': 'object'}],
+    }
+    payload = {
+        'model': 'models/example',
+        'response_format': {'type': 'json_schema', 'json_schema': {'schema': schema}},
+        'tools': [{'type': 'function', 'function': {'name': 'fetch', 'parameters': schema}}],
+    }
+    original = copy.deepcopy(payload)
+    _, body = native.build_request('anthropic', 'https://p', payload, binding('anthropic'))
+    closed = body['output_config']['format']['schema']
+    assert closed['additionalProperties'] is False
+    assert closed['properties']['items']['items']['anyOf'][0]['additionalProperties'] is False
+    assert closed['$defs']['example']['additionalProperties'] is False
+    assert closed['examples'] == schema['examples']
+    assert body['tools'][0]['input_schema'] == schema
+    assert payload == original
+    schema['additionalProperties'] = True
+    with pytest.raises(ValueError, match='additionalProperties'):
+        native.build_request('anthropic', 'https://p', payload, binding('anthropic'))
+    payload['response_format'] = {'type': 'json_object'}
+    with pytest.raises(ValueError, match='json_schema'):
+        native.build_request('anthropic', 'https://p', payload, binding('anthropic'))
+
+
+def test_incompatible_thinking_controls_fail_before_sending():
+    with pytest.raises(ValueError, match='max_tokens'):
+        native.prepare_payload('anthropic', {'thinking': {'type': 'enabled', 'budget_tokens': 4096}})
+    with pytest.raises(ValueError, match='thinkingBudget'):
+        native.prepare_payload('gemini', {'thinkingConfig': {'thinkingLevel': 'LOW', 'thinkingBudget': 10}})
+
+
+@pytest.mark.parametrize('legacy', [False, True])
+def test_gemini_synthetic_call_id_survives_sorted_storage(legacy):
+    b = binding()
+    block = {
+        'functionCall': {'name': 'fetch', 'args': {'z': 1, 'a': 2}},
+        'thoughtSignature': 'sig',
+        'partMetadata': {'opaque': 'preserve'},
+    }
+    response = {'responseId': 'reply', 'candidates': [{'finishReason': 'STOP', 'content': {'parts': [block]}}]}
+    message = native.normalize_response('gemini', response, 'models/example', b)['choices'][0]['message']
+    call = message['tool_calls'][0]
+    if legacy:
+        import hashlib
+
+        # Previous releases used insertion order when generating local IDs.
+        inputs = json.dumps([b, 'reply', 0, block['functionCall']], separators=(',', ':'))
+        call['id'] = 'call_gemini_' + hashlib.sha256(inputs.encode()).hexdigest()[:24]
+        data = message['reasoning_details'][0]['data']
+        data.pop('canonical_call_ids')
+        data['projection']['tool_calls'][0]['id'] = call['id']
+    saved = json.loads(json.dumps(message, sort_keys=True))
+    messages = [saved, {'role': 'tool', 'tool_call_id': call['id'], 'content': 'ok'}]
+    _, wire = native.build_request('gemini', 'https://p', {'model': 'models/example', 'messages': messages}, b)
+    assert wire['contents'][0]['parts'] == [block]
+    assert 'id' not in wire['contents'][1]['parts'][0]['functionResponse']

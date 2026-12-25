@@ -104,7 +104,8 @@ def test_streamed_native_envelopes_stay_at_each_round_and_roundtrip():
                     {'type': 'thinking', 'thinking': '', 'signature': f'signed-{index}'},
                     {'type': 'text', 'text': f'round {index}'},
                     {'type': 'tool_use', 'id': f'call-{index}', 'name': 'example', 'input': {}},
-                ]
+                ],
+                'stop_reason': 'tool_use',
             },
             data['model'],
             marker['binding'],

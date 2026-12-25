@@ -2589,6 +2589,7 @@ async def prepare_v2_request(
 
 
 async def _history_payload(snapshot: dict, model_id: str, models: dict | None = None) -> tuple[dict, list[dict]]:
+    from open_webui.utils.images.context import should_flatten_tool_images
     from open_webui.utils.middleware import get_reasoning_format, process_messages_with_output
     from open_webui.utils.payload import convert_chat_completions_messages_to_ollama
 
@@ -2620,6 +2621,7 @@ async def _history_payload(snapshot: dict, model_id: str, models: dict | None = 
         replay,
         reasoning_format=reasoning_format,
         include_tool_images=include_images,
+        flatten_tool_images=should_flatten_tool_images(model),
         preserve_compaction_ids=True,
         # Stored usage has no actor-specific native-tool/file-context settings.
         include_file_context=False,

@@ -2377,10 +2377,12 @@ async def count_message_tokens(
 
 
 async def passthrough_anthropic_messages(request: Request, form_data: dict, user) -> Response | dict:
+    from open_webui.utils.native_providers import endpoint_url
+
     requested_model, payload, url, key, headers, cookies = await openai.get_anthropic_request_target(
         request, form_data, user
     )
-    request_url = f'{url.rstrip("/")}/messages'
+    request_url = endpoint_url(url, 'messages')
     response = None
     streaming = False
 
@@ -2392,11 +2394,14 @@ async def passthrough_anthropic_messages(request: Request, form_data: dict, user
             data=JSONCodec.dumps(payload),
             headers=headers,
             cookies=cookies,
+            allow_redirects=False,
             ssl=AIOHTTP_CLIENT_SESSION_SSL,
             timeout=get_client_timeout(stream=bool(payload.get('stream'))),
         )
+        if 300 <= response.status < 400:
+            raise HTTPException(status_code=502, detail='Anthropic Messages does not follow redirects')
 
-        if 'text/event-stream' in response.headers.get('Content-Type', ''):
+        if response.status < 400 and 'text/event-stream' in response.headers.get('Content-Type', ''):
             streaming = True
             return StreamingResponse(
                 stream_wrapper(response),
@@ -2460,19 +2465,13 @@ async def generate_messages(
     """
     requested_model = form_data.get('model', '')
     set_audit_model(requested_model)
-    input_tokens = None
-    try:
-        input_tokens = await openai.count_anthropic_tokens(request, form_data, user)
-    except Exception:
-        # Counting must not turn a compatible generation request into an outage.
-        log.warning('Unable to count Anthropic input tokens for model %s', requested_model, exc_info=True)
-
     model_id = requested_model
     model_info = await Models.get_model_by_id(model_id)
     if model_info and model_info.base_model_id:
         model_id = model_info.base_model_id
 
     passthrough_params = []
+    api_config = {}
     models = request.app.state.OPENAI_MODELS
     if not models or model_id not in models:
         await openai.get_all_models(request, user=user)
@@ -2483,6 +2482,15 @@ async def generate_messages(
         if is_anthropic_messages_passthrough(url, api_config):
             return await passthrough_anthropic_messages(request, form_data, user)
         passthrough_params = api_config.get('passthrough_params') or []
+
+    # Native Messages already reports usage. Gemini has no Messages token-count endpoint.
+    input_tokens = None
+    if api_config.get('api_type') != 'gemini':
+        try:
+            input_tokens = await openai.count_anthropic_tokens(request, form_data, user)
+        except Exception:
+            # Counting must not turn a compatible generation request into an outage.
+            log.warning('Unable to count Anthropic input tokens for model %s', requested_model, exc_info=True)
 
     # Translate Anthropic into OpenAI before sending it through the house plumbing.
     openai_payload = convert_anthropic_payload_to_chat_completions(form_data, passthrough_params)
